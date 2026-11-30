@@ -43,12 +43,14 @@ pub fn extract_json(text: &str) -> Option<Value> {
 
 /// (valid answers, ids that still need an answer)
 pub fn parse_reply(text: &str, expected: &[String], codes: &HashSet<String>) -> (Vec<Answer>, Vec<String>) {
-    parse_reply_with(text, expected, codes, &[])
+    parse_reply_with(text, expected, codes, &[], false)
 }
 
 /// `fields` = names of the extra columns the AI was asked to fill ("extra": {name: value}).
+/// `open` = also keep columns the AI added on its own because the team's instructions asked for them
+/// (at most MAX_FIELDS, names up to 60 characters).
 /// A missing or odd extra value never makes the answer invalid.
-pub fn parse_reply_with(text: &str, expected: &[String], codes: &HashSet<String>, fields: &[String]) -> (Vec<Answer>, Vec<String>) {
+pub fn parse_reply_with(text: &str, expected: &[String], codes: &HashSet<String>, fields: &[String], open: bool) -> (Vec<Answer>, Vec<String>) {
     let mut ok: HashMap<String, Answer> = HashMap::new();
     if let Some(v) = extract_json(text) {
         let list = v.get("results").and_then(|r| r.as_array()).cloned().or_else(|| v.as_array().cloned()).unwrap_or_default();
@@ -86,6 +88,18 @@ pub fn parse_reply_with(text: &str, expected: &[String], codes: &HashSet<String>
                         extra.insert(name.clone(), v);
                     }
                 }
+                if open {
+                    for (k, v) in obj {
+                        let name = k.split_whitespace().collect::<Vec<_>>().join(" ");
+                        let known = fields.iter().any(|f| f.trim().eq_ignore_ascii_case(&name)) || extra.keys().any(|e| e.eq_ignore_ascii_case(&name));
+                        if name.is_empty() || name.chars().count() > 60 || known || extra.len() >= crate::cause_rules::MAX_FIELDS {
+                            continue;
+                        }
+                        if let Some(v) = crate::cause_rules::clean_value(v) {
+                            extra.insert(name, v);
+                        }
+                    }
+                }
             }
             ok.insert(id.to_string(), Answer { id: id.to_string(), code, confidence: conf, reason, cause, extra });
         }
@@ -121,11 +135,21 @@ mod tests {
     #[test]
     fn reads_extra_columns_it_was_asked_for() {
         let t = r#"{"results":[{"id":"r1","code":"C01","confidence":0.9,"extra":{"Verify":" รอ\nตรวจสอบ ","other":"x"}},{"id":"r2","code":"C01","confidence":0.9,"extra":"bad"}]}"#;
-        let (a, miss) = parse_reply_with(t, &ids(2), &codes(), &["verify".into()]);
+        let (a, miss) = parse_reply_with(t, &ids(2), &codes(), &["verify".into()], false);
         assert!(miss.is_empty());
         assert_eq!(a[0].extra.get("verify").map(String::as_str), Some("รอ ตรวจสอบ"));
         assert_eq!(a[0].extra.len(), 1);
         assert!(a[1].extra.is_empty());
+    }
+
+    #[test]
+    fn keeps_columns_the_instructions_asked_for() {
+        let t = r#"{"results":[{"id":"r1","code":"C01","confidence":0.9,"extra":{" verify ":"รอตรวจสอบ","":"x","n":null}}]}"#;
+        let (a, _) = parse_reply_with(t, &ids(1), &codes(), &[], true);
+        assert_eq!(a[0].extra.get("verify").map(String::as_str), Some("รอตรวจสอบ"));
+        assert_eq!(a[0].extra.len(), 1);
+        let (a, _) = parse_reply_with(t, &ids(1), &codes(), &[], false);
+        assert!(a[0].extra.is_empty()); // no instructions → nothing extra is kept
     }
 
     #[test]

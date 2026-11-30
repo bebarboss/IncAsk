@@ -18,7 +18,7 @@ pub const OPS: [&str; 4] = ["eq", "contains", "starts", "empty"];
 const MAX_RULES: usize = 50;
 const MAX_INSTRUCTIONS: usize = 3000;
 const CONTEXT_CHARS: usize = 300;
-const MAX_FIELDS: usize = 10;
+pub const MAX_FIELDS: usize = 10;
 const MAX_VALUE: usize = 200;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -138,10 +138,10 @@ impl CauseConfig {
     pub fn decide(&self, rule: Option<String>, category: Option<String>, ai: Option<String>) -> Option<String> {
         rule.or(if self.category_first { category.or(ai) } else { ai.or(category) })
     }
-    /// Appended to a ticket's text for the AI: "ข้อมูลประกอบต้นเหตุ: Solution: …; ClosureCode: …".
+    /// Appended to a ticket's text for the AI: "ข้อมูลประกอบ: Solution: …; ClosureCode: …".
     pub fn context_text(&self, source: &Map<String, Value>) -> String {
         let parts: Vec<String> = self
-            .context_cols
+            .context_columns(source.keys())
             .iter()
             .filter_map(|c| {
                 let v = text_of(source.get(c));
@@ -151,8 +151,23 @@ impl CauseConfig {
         if parts.is_empty() {
             String::new()
         } else {
-            format!("\nข้อมูลประกอบต้นเหตุ: {}", parts.join("; "))
+            format!("\nข้อมูลประกอบ: {}", parts.join("; "))
         }
+    }
+    /// Source columns sent with the ticket: the chosen ones, then every column the instructions name
+    /// (e.g. "ตรวจสอบ column Solution …" sends Solution). Names shorter than 3 characters are ignored.
+    pub fn context_columns<'a>(&self, columns: impl IntoIterator<Item = &'a String>) -> Vec<String> {
+        let mut out: Vec<String> = self.context_cols.clone();
+        let text = self.instructions.to_lowercase();
+        if !text.trim().is_empty() {
+            for c in columns {
+                let n = c.trim().to_lowercase();
+                if n.chars().count() >= 3 && text.contains(&n) && !out.iter().any(|x| x.eq_ignore_ascii_case(c)) {
+                    out.push(c.clone());
+                }
+            }
+        }
+        out
     }
     /// the extra columns the AI is asked to fill
     pub fn ai_fields(&self) -> Vec<&ExtraField> {
@@ -165,6 +180,12 @@ impl CauseConfig {
             let v = f.rule_value(source).or_else(|| if f.ai { ai.get(&f.name).cloned() } else { None }).unwrap_or_else(|| f.default.clone());
             if !v.is_empty() {
                 out.insert(f.name.clone(), v);
+            }
+        }
+        // columns the AI added because the instructions asked for them
+        for (k, v) in ai {
+            if !self.fields.iter().any(|f| f.name.eq_ignore_ascii_case(k)) && !v.is_empty() {
+                out.insert(k.clone(), v.clone());
             }
         }
         out
@@ -391,10 +412,27 @@ pub fn apply_existing(conn: &mut Connection, dry_run: bool) -> AppResult<ApplyRe
 
 /// A person sets one extra column of some tickets; an empty value clears what they typed (the
 /// rule / AI value comes back).
+/// Names of the extra result columns: the configured ones, then those the AI added because the
+/// instructions asked for them (most used first).
+pub fn extra_columns(conn: &Connection) -> AppResult<Vec<String>> {
+    let mut out: Vec<String> = load(conn).fields.into_iter().map(|f| f.name).collect();
+    let mut st = conn.prepare(
+        "SELECT j.key FROM classifications c, json_each(c.extra_json) j
+         WHERE c.extra_json IS NOT NULL AND json_valid(c.extra_json) GROUP BY j.key ORDER BY COUNT(*) DESC, j.key",
+    )?;
+    for k in st.query_map([], |r| r.get::<_, String>(0))? {
+        let k = k?;
+        if !out.iter().any(|x| x.eq_ignore_ascii_case(&k)) {
+            out.push(k);
+        }
+    }
+    Ok(out)
+}
+
 pub fn set_extra(conn: &mut Connection, ticket_ids: &[String], name: &str, value: &str) -> AppResult<usize> {
     let cfg = load(conn);
-    if !cfg.fields.iter().any(|f| f.name == name) {
-        return Err(AppError::new("invalid_field", format!("ไม่มีคอลัมน์ \"{name}\" ในตั้งค่าโปรเจกต์")));
+    if !extra_columns(conn)?.iter().any(|f| f == name) {
+        return Err(AppError::new("invalid_field", format!("ไม่มีคอลัมน์ \"{name}\" ในผลลัพธ์")));
     }
     let value: String = value.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(MAX_VALUE).collect();
     let tx = conn.transaction()?;
@@ -463,7 +501,14 @@ mod tests {
         assert_eq!(cfg.decide(None, c.clone(), a.clone()), a);
         assert_eq!(cfg.decide(None, c.clone(), None), c);
         let t = cfg.context_text(&src(&[("Solution", "แนะนำ\n ล้างแคช"), ("Empty", " ")]));
-        assert_eq!(t, "\nข้อมูลประกอบต้นเหตุ: Solution: แนะนำ ล้างแคช");
+        assert_eq!(t, "\nข้อมูลประกอบ: Solution: แนะนำ ล้างแคช");
+        // a column named in the instructions is sent too, without ticking it
+        let named = CauseConfig { instructions: "ถ้า solution อ้าง INC ใส่ verify".into(), ..Default::default() };
+        let t = named.context_text(&src(&[("Solution", "เปิด INC01"), ("Phone", "081")]));
+        assert_eq!(t, "\nข้อมูลประกอบ: Solution: เปิด INC01");
+        // a column the AI added on its own is kept next to the configured ones
+        let ai: Extra = [("verify".to_string(), "User".to_string())].into_iter().collect();
+        assert_eq!(named.decide_extra(&src(&[]), &ai).get("verify").map(String::as_str), Some("User"));
         assert!(!cfg.key_extra().is_empty());
         assert!(CauseConfig::default().key_extra().is_empty());
     }

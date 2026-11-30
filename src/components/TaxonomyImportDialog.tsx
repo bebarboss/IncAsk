@@ -4,7 +4,6 @@ import { useEffect, useState } from "react";
 import { AlertTriangle, Check, CircleAlert, Upload } from "lucide-react";
 import { api, errMsg } from "../lib/api";
 import type { ImportColumnRole, Service, TaxonomyImportPreview } from "../lib/types";
-import { CauseChip } from "./Cause";
 import { fmtInt } from "../lib/format";
 import { th } from "../i18n/th";
 import { useApp } from "../state";
@@ -16,7 +15,7 @@ const EXT = ["xlsx", "xls", "csv"];
 const ROLE_LABEL: Record<ImportColumnRole, string> = {
   level: "ชั้นหมวด", service: "เซอร์วิส", description: "คำอธิบาย", examples: "ตัวอย่าง", cause: "ต้นเหตุ (Classification)", ignore: "ไม่ใช้",
 };
-const ROLE_ORDER: ImportColumnRole[] = ["level", "service", "description", "examples", "cause", "ignore"];
+const ROLE_ORDER: ImportColumnRole[] = ["level", "service", "description", "examples", "ignore"];
 
 export async function downloadTemplate(toast: (m: string) => void) {
   const path = await api.pickSavePath("IncAsk_หมวดหมู่_เทมเพลต.xlsx", [{ name: "Excel", extensions: ["xlsx"] }]);
@@ -53,6 +52,8 @@ export function TaxonomyImportDialog({ projectId, service, initialPath, onClose,
     setPath(p);
     try {
       const pv = await api.previewTaxonomyImport(projectId, p, service?.name ?? null, r);
+      // ต้นเหตุ is no longer used: a column guessed as one is not imported
+      if (!r && pv.roles.includes("cause")) return await load(p, pv.roles.map((x) => (x === "cause" ? "ignore" : x)));
       setPreview(pv);
       setHeaders(pv.headers);
       setRoles(pv.roles);
@@ -116,7 +117,7 @@ export function TaxonomyImportDialog({ projectId, service, initialPath, onClose,
       {roles && headers.length > 0 && (
         <details className="card" style={{ padding: "10px 14px" }} open={!preview || levelCount === 0 || levelCount > 6}>
           <summary style={{ cursor: "pointer", fontWeight: 600, fontSize: 14 }}>
-            คอลัมน์ในไฟล์ · ชั้นหมวด {levelCount} คอลัมน์{roles.includes("cause") ? " · มีต้นเหตุ" : ""} <span className="muted" style={{ fontWeight: 400, fontSize: 12 }}>(เดาให้แล้ว แก้ได้)</span>
+            คอลัมน์ในไฟล์ · ชั้นหมวด {levelCount} คอลัมน์ <span className="muted" style={{ fontWeight: 400, fontSize: 12 }}>(เดาให้แล้ว แก้ได้)</span>
           </summary>
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(190px, 1fr))", gap: "6px 12px", marginTop: 10, maxHeight: 220, overflowY: "auto" }}>
             {headers.map((h, i) => (
@@ -128,7 +129,7 @@ export function TaxonomyImportDialog({ projectId, service, initialPath, onClose,
               </label>
             ))}
           </div>
-          <p className="field-hint" style={{ marginTop: 8 }}>ชั้นหมวดเรียงจากซ้ายไปขวาตามไฟล์ · ช่องชั้นสุดท้ายที่ว่างจะเป็น "ทั่วไป" · ต้นเหตุ: User → ผู้ใช้, Program/Software → โปรแกรม</p>
+          <p className="field-hint" style={{ marginTop: 8 }}>ชั้นหมวดเรียงจากซ้ายไปขวาตามไฟล์ · ช่องชั้นสุดท้ายที่ว่างจะเป็น "ทั่วไป"</p>
         </details>
       )}
       {preview && (
@@ -159,11 +160,10 @@ export function TaxonomyImportDialog({ projectId, service, initialPath, onClose,
               {s.rows.length > 0 && (
                 <div className="table-wrap" style={{ maxHeight: 160, border: "1px solid var(--border-soft)", borderRadius: 8 }}>
                   <table className="tbl">
-                    <thead><tr>{s.columns.map((c) => <th key={c}>{c}</th>)}<th>คำอธิบาย</th>{roles?.includes("cause") && <th>ต้นเหตุ</th>}</tr></thead>
+                    <thead><tr>{s.columns.map((c) => <th key={c}>{c}</th>)}<th>คำอธิบาย</th></tr></thead>
                     <tbody>
                       {s.rows.slice(0, 6).map((r, i) => (
-                        <tr key={i}>{s.columns.map((c) => <td key={c}>{r.values[c]}</td>)}<td className="muted">{r.description || "—"}</td>
-                          {roles?.includes("cause") && <td>{r.cause ? <CauseChip cause={r.cause} /> : <span className="muted">AI ประเมิน</span>}</td>}</tr>
+                        <tr key={i}>{s.columns.map((c) => <td key={c}>{r.values[c]}</td>)}<td className="muted">{r.description || "—"}</td></tr>
                       ))}
                     </tbody>
                   </table>

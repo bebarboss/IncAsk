@@ -12,7 +12,7 @@ import { AiInstructions } from "../components/AiInstructions";
 type Section = "taxonomy" | "ai" | "patterns" | "columns" | "display" | "share";
 const SECTIONS: [Section, string][] = [
   ["taxonomy", "เซอร์วิสและหมวดหมู่"],
-  ["ai", "คำสั่งถึง AI และต้นเหตุ"],
+  ["ai", "คำสั่งถึง AI"],
   ["patterns", "รูปแบบรีพอร์ต"],
   ["columns", "คอลัมน์ผลลัพธ์"],
   ["display", "สีและการแสดงผล"],

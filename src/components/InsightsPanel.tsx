@@ -8,7 +8,6 @@ import type { Insight, InsightCategory, InsightRun } from "../lib/types";
 import { fmtInt, money, thMonth } from "../lib/format";
 import { useApp } from "../state";
 import { ProgressBar } from "./ProgressBar";
-import { CauseChip } from "./Cause";
 
 type Cat = InsightCategory;
 
@@ -123,7 +122,6 @@ export function InsightsPanel({ projectId, from, to }: { projectId: string; from
                       : <span className="muted" style={{ fontSize: 12, fontWeight: 400 }}>ยังไม่ได้วิเคราะห์</span>}
                   </span>
                 </button>
-                {c.cause && <CauseChip cause={c.cause} />}
                 <span className="chip neutral" title="ทิกเก็ตในช่วงนี้">{fmtInt(c.count)}</span>
                 <button className="icon-btn" disabled={!!busy} aria-label={`${ins ? "วิเคราะห์ใหม่" : "วิเคราะห์"} ${c.label}`} title={ins ? "วิเคราะห์ใหม่" : "วิเคราะห์หมวดนี้"} onClick={() => analyze([c], false)}>
                   {ins ? <RefreshCw size={15} strokeWidth={1.8} /> : <Sparkles size={15} strokeWidth={1.8} />}

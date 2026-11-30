@@ -96,6 +96,7 @@ pub fn run() {
             commands::set_category,
             commands::set_cause,
             commands::set_extra,
+            commands::extra_columns,
             commands::pivot_query,
             commands::pivot_drill,
             commands::pivot_charts,

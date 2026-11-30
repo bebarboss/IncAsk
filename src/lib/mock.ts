@@ -119,6 +119,7 @@ const PREVIEW_ROWS = [
   ["INC0102347", "03/10/2569", "คุณกมล ท.", "IPTV", "เข้าแอปไม่ได้", "ล็อกอินแอปดูทีวีแล้วขึ้นข้อความผิดพลาด", "โทร", "ปิดแล้ว"],
   ["INC0102348", "03/10/2569", "คุณศิริ บ.", "Internet", "ย้ายที่ติดตั้ง", "ต้องการย้ายจุดติดตั้งไปบ้านใหม่ปลายเดือน", "โทร", "รอนัดหมาย"],
 ];
+const SOLUTIONS = ["แนะนำให้ล้างแคชแล้วใช้งานได้", "ตรวจสอบและเปิด Incident INC0045123 ให้ทีมระบบ", "รีสตาร์ทเครื่องแล้วปกติ", "อ้างอิง INC0044871 รอทีมแก้ไข", "แนะนำวิธีตั้งค่าใหม่"];
 const PREVIEW_ROLES: Role[] = ["ticket", "date", "none", "service", "problem", "problem", "none", "none"];
 
 interface ProjectData {
@@ -187,6 +188,7 @@ function buildProject(project: Project, scale: number, seed: number, serviceName
               "รายละเอียดปัญหา": detail,
               "ช่องทาง": pick(CHANNELS),
               "สถานะ": pick(STATUS),
+              "Solution": pick(SOLUTIONS),
             },
           });
         }
@@ -208,6 +210,17 @@ export function createMockBackend(): Backend {
     return r.value.split("|").map((w) => w.trim().toLowerCase()).filter(Boolean).some((w) => r.op === "eq" ? v === w : r.op === "contains" ? v.includes(w) : v.startsWith(w));
   };
   const mockAi = (name: string, text: string) => (/ไม่ได้|error|ล่ม|ช้า/i.test(text) ? `${name}: สูง` : `${name}: ต่ำ`);
+  /** mock of the AI following "เพิ่ม column ชื่อ X ใส่ "A" ... ไม่ใช่ "B"" in the instructions */
+  const instrExtra = (instructions: string, t: TicketRow): Record<string, string> => {
+    const name = /(?:column|คอลัมน์)\s*(?:ใหม่\s*)?ชื่อ\s*"?([^\s"]+)"?/i.exec(instructions)?.[1];
+    if (!name) return {};
+    const vals = [...instructions.matchAll(/"([^"]+)"/g)].map((m) => m[1]).filter((v) => v !== name);
+    const low = instructions.toLowerCase();
+    const named = Object.keys(t.sourceRow).filter((c) => c.length >= 3 && low.includes(c.toLowerCase()));
+    const text = (named.length ? named.map((c) => t.sourceRow[c]).join(" ") : t.problemText).toLowerCase();
+    const hit = /incident|\binc/.test(text);
+    return { [name]: (hit ? vals[0] : vals[1]) ?? (hit ? "ใช่" : "ไม่ใช่") };
+  };
   const decideExtra = (cfg: import("./types").CauseConfig | undefined, t: TicketRow): Record<string, string> => {
     const out: Record<string, string> = {};
     for (const f of cfg?.fields ?? []) {
@@ -215,7 +228,7 @@ export function createMockBackend(): Backend {
       const val = v || f.default;
       if (val) out[f.name] = val;
     }
-    return out;
+    return { ...instrExtra(cfg?.instructions ?? "", t), ...out };
   };
   const params = new URLSearchParams(typeof location !== "undefined" ? location.search : "");
   const gatewayDown = params.get("gateway") === "down";
@@ -339,6 +352,12 @@ export function createMockBackend(): Backend {
       if (j.done >= j.total) {
         j.status = "done";
         j.etaSec = 0;
+        // the "AI" now follows the saved instructions: refresh the extra columns
+        const cfg = causeCfg[j.projectId];
+        for (const t of lazy(j.projectId).tickets) {
+          if (["error", "unknown_service", "pending"].includes(t.source)) continue;
+          t.extra = { ...decideExtra(cfg, t), ...(t.humanExtra ?? {}) };
+        }
       }
       emit("classify://progress", clone(j));
     }
@@ -658,7 +677,7 @@ export function createMockBackend(): Backend {
         items: pick.slice(0, 20).map((t, i) => ({
           ticketNo: t.ticketNo, service: t.service, text: t.problemText, category: i % 9 === 4 ? null : Object.values(t.fields).join(" › ") || null,
           confidence: i % 9 === 4 ? 0.3 : t.confidence ?? 0.8, reason: i % 9 === 4 ? "ไม่ตรงหมวดใดชัดเจน" : t.reason, cause: i % 9 === 4 ? "unclear" : t.cause ?? "unclear",
-          extra: Object.fromEntries((causeCfg[projectId]?.fields ?? []).filter((f) => f.ai).map((f) => [f.name, mockAi(f.name, t.problemText)])), low: i % 9 === 4 || (t.confidence ?? 1) < 0.7, error: null,
+          extra: decideExtra(causeCfg[projectId], t), low: i % 9 === 4 || (t.confidence ?? 1) < 0.7, error: null,
         })),
         tokensIn: 8200, tokensOut: 940, cost: 0.019, elapsedMs: 1480,
       };
@@ -707,7 +726,7 @@ export function createMockBackend(): Backend {
       const lowCount = lazy(projectId).tickets.filter(isLow).length;
       return { total: all.length, lowCount, rows: clone(all.slice(q.offset, q.offset + q.limit)) };
     },
-    sourceColumns: async () => [...PREVIEW_HEADERS],
+    sourceColumns: async () => [...PREVIEW_HEADERS, "Solution"],
     setCategory: async (projectId, ids, fields) => {
       await wait(80);
       const d = lazy(projectId);
@@ -767,9 +786,14 @@ export function createMockBackend(): Backend {
     exportHtml: async () => { await wait(700); return 512_000; },
     listInsights: async (projectId, from, to) => clone(insights.filter((i) => i.projectId === projectId && i.from === from && i.to === to).map(({ projectId: _p, ...i }) => i)),
     getCauseConfig: async (projectId) => clone(causeCfg[projectId] ?? { instructions: "", contextCols: [], rules: [], categoryFirst: true, fields: [] }),
+    extraColumns: async (projectId) => {
+      const names = new Set<string>((causeCfg[projectId]?.fields ?? []).map((f) => f.name));
+      for (const t of lazy(projectId).tickets) Object.keys(t.extra ?? {}).forEach((k) => names.add(k));
+      return [...names];
+    },
     setExtra: async (projectId, ids, name, value) => {
       await wait(60);
-      if (!(causeCfg[projectId]?.fields ?? []).some((f) => f.name === name)) throw { code: "invalid_field", message: `ไม่มีคอลัมน์ "${name}" ในตั้งค่าโปรเจกต์` };
+      if (!lazy(projectId).tickets.some((t) => t.extra && name in t.extra)) throw { code: "invalid_field", message: `ไม่มีคอลัมน์ "${name}" ในตั้งค่าโปรเจกต์` };
       const rows = lazy(projectId).tickets.filter((t) => ids.includes(t.id) && !["error", "unknown_service", "pending"].includes(t.source));
       if (!rows.length) throw { code: "not_classified", message: "ทิกเก็ตนี้ยังไม่ได้จัดหมวด — จัดหมวดก่อนแล้วค่อยแก้" };
       const v = value.trim();

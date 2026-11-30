@@ -270,7 +270,8 @@ pub async fn ask_batch(llm: &LlmFn, svc: &ServiceCtx, items: &[Item], base: Dura
         if let Some(cost) = c.cost {
             *out.cost.get_or_insert(0.0) += cost;
         }
-        let (answers, missing) = parse::parse_reply_with(&c.content, &ask, &svc.codes, &names);
+        let open = !svc.cause_cfg.instructions.trim().is_empty();
+        let (answers, missing) = parse::parse_reply_with(&c.content, &ask, &svc.codes, &names, open);
         for a in answers {
             let idx = a.id[1..].parse::<usize>().unwrap_or(1) - 1;
             out.answers.insert(idx, a);

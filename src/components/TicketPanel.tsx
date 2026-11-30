@@ -7,10 +7,8 @@ import type { Service, TaxonomyRow, TicketRow } from "../lib/types";
 import { categoryLabel, fmtInt, thDate } from "../lib/format";
 import { th } from "../i18n/th";
 import type { CellRef } from "./PivotTable";
-import { CauseChip, CauseSelect } from "./Cause";
-import { causeLabel } from "../lib/cause";
 
-export function TicketPanel({ cell, data, taxonomy, onClose, onSave, onSaveCause, onSeeAll, emptyText, extraCols }: {
+export function TicketPanel({ cell, data, taxonomy, onClose, onSave, onSeeAll, emptyText, extraCols }: {
   extraCols?: string[];
   cell: CellRef;
   data: { total: number; rows: TicketRow[] } | null;
@@ -18,8 +16,6 @@ export function TicketPanel({ cell, data, taxonomy, onClose, onSave, onSaveCause
   onClose: () => void;
   /** save a new category for one ticket; resolves when pivot/charts have been refreshed */
   onSave?: (ticket: TicketRow, fields: Record<string, string>) => Promise<void>;
-  /** save ต้นเหตุ for one ticket */
-  onSaveCause?: (ticket: TicketRow, cause: string) => Promise<void>;
   onSeeAll?: () => void;
   emptyText?: string;
 }) {
@@ -51,7 +47,6 @@ export function TicketPanel({ cell, data, taxonomy, onClose, onSave, onSaveCause
                 <span className="ellipsis" style={{ fontSize: 13, color: "var(--text-2)", width: "100%" }}>{t.problemText}</span>
                 <span style={{ display: "flex", alignItems: "center", gap: 8, width: "100%" }}>
                   <span className="ellipsis" style={{ fontSize: 12, color: "var(--accent-ink)", fontWeight: 600 }}>{categoryLabel(cols(t), t.fields) || th.source[t.source]}</span>
-                  {t.cause && <span style={{ marginLeft: "auto" }}><CauseChip cause={t.cause} /></span>}
                 </span>
               </button>
             ))}
@@ -63,33 +58,31 @@ export function TicketPanel({ cell, data, taxonomy, onClose, onSave, onSaveCause
           )}
         </>
       ) : (
-        <Detail ticket={detail} columns={cols(detail)} rows={taxonomy?.[detail.service]?.rows} onBack={() => setDetailId(null)} onClose={onClose} onSave={onSave} onSaveCause={onSaveCause} extraCols={extraCols} />
+        <Detail ticket={detail} columns={cols(detail)} rows={taxonomy?.[detail.service]?.rows} onBack={() => setDetailId(null)} onClose={onClose} onSave={onSave} extraCols={extraCols} />
       )}
     </aside>
   );
 }
 
 /** One ticket on its own in the side panel (หน้าผลลัพธ์): same detail + editors, no list to go back to. */
-export function TicketSidebar({ ticket, columns, rows, onClose, onSave, onSaveCause, extraCols, onSaveExtra }: {
+export function TicketSidebar({ ticket, columns, rows, onClose, onSave, extraCols, onSaveExtra }: {
   extraCols?: string[];
   onSaveExtra?: (ticket: TicketRow, name: string, value: string) => Promise<void>;
   ticket: TicketRow; columns: string[]; rows?: TaxonomyRow[]; onClose: () => void;
   onSave?: (ticket: TicketRow, fields: Record<string, string>) => Promise<void>;
-  onSaveCause?: (ticket: TicketRow, cause: string) => Promise<void>;
 }) {
   return (
     <aside className="drill" aria-label={`รายละเอียดทิกเก็ต ${ticket.ticketNo}`}>
-      <Detail ticket={ticket} columns={columns} rows={rows} onClose={onClose} onSave={onSave} onSaveCause={onSaveCause} extraCols={extraCols} onSaveExtra={onSaveExtra} />
+      <Detail ticket={ticket} columns={columns} rows={rows} onClose={onClose} onSave={onSave} extraCols={extraCols} onSaveExtra={onSaveExtra} />
     </aside>
   );
 }
 
-function Detail({ ticket, columns, rows, onBack, onClose, onSave, onSaveCause, extraCols, onSaveExtra }: {
+function Detail({ ticket, columns, rows, onBack, onClose, onSave, extraCols, onSaveExtra }: {
   extraCols?: string[];
   onSaveExtra?: (ticket: TicketRow, name: string, value: string) => Promise<void>;
   ticket: TicketRow; columns: string[]; rows?: TaxonomyRow[]; onBack?: () => void; onClose: () => void;
   onSave?: (ticket: TicketRow, fields: Record<string, string>) => Promise<void>;
-  onSaveCause?: (ticket: TicketRow, cause: string) => Promise<void>;
 }) {
   const [pick, setPick] = useState<Record<string, string>>({ ...ticket.fields });
   const [busy, setBusy] = useState(false);
@@ -137,15 +130,8 @@ function Detail({ ticket, columns, rows, onBack, onClose, onSave, onSaveCause, e
             <span className="muted" style={{ fontSize: 12 }}>AI จัดหมวดเป็น · ความมั่นใจ {ticket.confidence != null ? `${Math.round(ticket.confidence * 100)}%` : "—"}</span>
             <span style={{ fontWeight: 600, color: "var(--text)" }}>{aiLabel || "ไม่ตรงหมวดใด"}</span>
             {ticket.reason && <span style={{ fontSize: 12 }}>เหตุผล: {ticket.reason}</span>}
-            {(ticket.aiCause ?? ticket.cause) && <span style={{ fontSize: 12 }}>ต้นเหตุที่ AI ประเมิน: {causeLabel(ticket.aiCause ?? ticket.cause)}</span>}
           </div>
         )}
-        <div className="field">
-          <label htmlFor="td-cause">ต้นเหตุ</label>
-          {onSaveCause && !["error", "unknown_service", "pending"].includes(ticket.source) ? (
-            <CauseSelect id="td-cause" value={ticket.cause ?? null} onChange={(c) => onSaveCause(ticket, c).catch((e) => setError((e as { message?: string }).message ?? String(e)))} />
-          ) : <span><CauseChip cause={ticket.cause} /></span>}
-        </div>
         {(extraCols ?? []).map((name) => (
           <ExtraEditor key={`${ticket.id}:${name}`} ticket={ticket} name={name} onSave={onSaveExtra} onError={setError} />
         ))}

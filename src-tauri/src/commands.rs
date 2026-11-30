@@ -640,6 +640,12 @@ pub fn set_cause(state: S<'_>, project_id: String, ticket_ids: Vec<String>, caus
     crate::results::set_cause(&mut open_project(&state, &project_id)?, &ticket_ids, &cause, &user)
 }
 
+/// Names of the extra result columns the tickets have.
+#[tauri::command]
+pub fn extra_columns(state: S<'_>, project_id: String) -> AppResult<Vec<String>> {
+    crate::cause_rules::extra_columns(&open_project(&state, &project_id)?)
+}
+
 /// A person sets one extra column of some tickets (empty = back to the rule / AI value).
 #[tauri::command]
 pub fn set_extra(state: S<'_>, project_id: String, ticket_ids: Vec<String>, name: String, value: String) -> AppResult<usize> {

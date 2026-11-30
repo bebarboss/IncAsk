@@ -31,13 +31,12 @@ fn one_line(s: &str) -> String {
 /// the built-in rules and wins where they disagree; the output format stays fixed.
 /// `extra` = (name, instruction) of the extra columns the AI fills, as `"extra":{name: value}`.
 pub fn system_prompt(service: &str, columns: &[String], cats: &[Cat], few_shot: &[(String, String)], team: &str, extra: &[(String, String)]) -> String {
-    let cause = "cause คือต้นเหตุของปัญหา ตอบหนึ่งค่า: \"user\" = เกิดจากผู้ใช้ (ใช้งานผิดวิธี ตั้งค่าผิด ไม่เข้าใจวิธีใช้ ลืมรหัส กรอกข้อมูลผิด), \
-         \"program\" = เกิดจากโปรแกรมหรือระบบ (บั๊ก error ระบบล่มหรือช้า ข้อมูลในระบบผิด ทำงานไม่ตรงที่ควร), \
-         \"unclear\" = ข้อความไม่พอจะบอกได้ ห้ามเดา · ถ้าท้ายข้อความทิกเก็ตมี \"ข้อมูลประกอบต้นเหตุ\" ให้ใช้ช่วยตัดสิน";
     let team = match team.trim() {
         "" => String::new(),
         t => format!(
-            "\nคำสั่งเพิ่มเติมจากทีม (ถ้าขัดกับข้อด้านบน ให้ทำตามคำสั่งนี้ · แต่ต้องตอบตามรูปแบบ JSON และใช้เฉพาะ code ในรายการเสมอ):\n{t}\n"
+            "\nคำสั่งเพิ่มเติมจากทีม (ถ้าขัดกับข้อด้านบน ให้ทำตามคำสั่งนี้ · แต่ต้องตอบตามรูปแบบ JSON และใช้เฉพาะ code ในรายการเสมอ):\n{t}\n\
+             ถ้าคำสั่งของทีมขอให้เพิ่มหรือใส่คอลัมน์ในผลลัพธ์ ให้ตอบค่าของคอลัมน์นั้นใน \"extra\" ของทุกทิกเก็ต เช่น \"extra\":{{\"verify\":\"User\"}} \
+             ใช้ชื่อคอลัมน์ตามที่ทีมเขียนทุกตัวอักษร ค่าเป็นข้อความสั้นตามที่ทีมกำหนด · ถ้าทีมไม่ได้ขอคอลัมน์ ไม่ต้องมี extra\n"
         ),
     };
     let (extra_rule, extra_example) = if extra.is_empty() {
@@ -54,10 +53,10 @@ pub fn system_prompt(service: &str, columns: &[String], cats: &[Cat], few_shot: 
         "คุณคือผู้จัดหมวดหมู่ทิกเก็ตปัญหาของลูกค้าสำหรับเซอร์วิส \"{service}\"\n\
          เลือกหมวดให้แต่ละทิกเก็ตจาก \"รายการหมวดหมู่\" ด้านล่างเท่านั้น ห้ามสร้างหมวดใหม่ ห้ามแก้ตัวสะกด\n\
          ถ้าไม่มีหมวดไหนตรง ให้ใช้แถวที่เป็น \"อื่นๆ\" ถ้ามี ถ้าไม่มีให้ตอบ null และ confidence ต่ำ\n\
-         {cause}\n\
+         ถ้าท้ายข้อความทิกเก็ตมี \"ข้อมูลประกอบ\" (คอลัมน์อื่นจากไฟล์ เช่น Solution) ให้ใช้ประกอบการตอบ\n\
          confidence คือความมั่นใจ 0–1 ของหมวด · reason สั้นไม่เกิน 1 ประโยค ภาษาไทย\n\
          {extra_rule}\
-         ตอบเป็น JSON ตาม schema เท่านั้น ไม่มีข้อความอื่น: {{\"results\":[{{\"id\":\"r1\",\"code\":\"C01\",\"cause\":\"program\",\"confidence\":0.92,\"reason\":\"...\"{extra_example}}}]}}\n\
+         ตอบเป็น JSON ตาม schema เท่านั้น ไม่มีข้อความอื่น: {{\"results\":[{{\"id\":\"r1\",\"code\":\"C01\",\"confidence\":0.92,\"reason\":\"...\"{extra_example}}}]}}\n\
          {team}\n\
          รายการหมวดหมู่ (code | {} | คำอธิบาย | ตัวอย่าง):\n",
         columns.join(" | ")
@@ -115,12 +114,12 @@ mod tests {
         assert!(s.contains("code | หัวข้อหลัก | หัวข้อย่อย | คำอธิบาย | ตัวอย่าง"));
         assert!(s.contains("C01 | การเชื่อมต่อ | เน็ตหลุดเป็นช่วง | ใช้งานได้แต่หลุด / เป็นระยะ | เน็ตหลุดทุกคืน"));
         assert!(s.contains("หัวข้อ: เน็ตช้า → C01"));
-        assert!(s.contains("\"cause\":\"program\"") && s.contains("\"unclear\" = "));
+        assert!(!s.contains("cause") && s.contains(r#"{"id":"r1","code":"C01","confidence":0.92"#));
         let custom = system_prompt("Internet", &cols, &cats, &[], "เปิด Incident = program", &[("verify".into(), "ถ้า Solution อ้าง incident ใส่ รอตรวจสอบ\nไม่งั้น User".into())]);
         assert!(custom.contains("- \"verify\": ถ้า Solution อ้าง incident ใส่ รอตรวจสอบ ไม่งั้น User"));
         assert!(custom.contains(r#""reason":"...","extra":{"verify":"..."}}]}"#));
         assert!(!s.contains("extra"));
-        assert!(custom.contains("คำสั่งเพิ่มเติมจากทีม") && custom.contains("\nเปิด Incident = program\n") && custom.contains("ลืมรหัส"));
+        assert!(custom.contains("คำสั่งเพิ่มเติมจากทีม") && custom.contains("\nเปิด Incident = program\n") && custom.contains("\"extra\":{\"verify\":\"User\"}"));
         assert!(!s.contains("คำสั่งเพิ่มเติมจากทีม"));
         assert_eq!(cats[0].label(&cols), "การเชื่อมต่อ › เน็ตหลุดเป็นช่วง");
     }
