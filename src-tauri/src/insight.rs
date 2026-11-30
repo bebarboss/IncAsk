@@ -165,7 +165,21 @@ fn week_label(date: &str) -> String {
     format!("{} {y} สัปดาห์ {} ({a}–{b})", MON[(m.clamp(1, 12) - 1) as usize], i + 1)
 }
 
-pub fn system_prompt() -> String {
+/// `team` = what the team typed in "คำสั่งเพิ่มเติมตอนวิเคราะห์" — extra points to cover, appended.
+pub fn system_prompt(team: &str) -> String {
+    let mut s = base_prompt();
+    if !team.trim().is_empty() {
+        s.push_str(&format!(
+            "
+คำสั่งเพิ่มเติมจากทีม (ทำตามนี้ด้วย ถ้าต้องการหัวข้อเพิ่ม ให้ใส่ไว้ใน summary หรือช่องที่ใกล้ที่สุด · ยังต้องตอบเป็น JSON รูปแบบเดิม):
+{}",
+            team.trim()
+        ));
+    }
+    s
+}
+
+fn base_prompt() -> String {
     "คุณเป็นนักวิเคราะห์ปัญหาของทีม Helpdesk อ่านทิกเก็ตตัวอย่างของหมวดเดียว แล้วสรุปเพื่อใช้ในที่ประชุมสรุปปัญหารายเดือน\n\
      ใช้เฉพาะข้อมูลที่อยู่ในทิกเก็ต ห้ามเดาเกินข้อมูล ถ้าข้อมูลไม่พอให้เขียนว่า \"ข้อมูลไม่พอ\"\n\
      ห้ามใส่ชื่อคน รหัสพนักงาน อีเมล เบอร์โทร หรือเลขทิกเก็ตในคำตอบ\n\
@@ -328,6 +342,7 @@ pub type SaveFn = Arc<dyn Fn(&Input, &Analysis, (u64, u64)) -> AppResult<()> + S
 
 /// Ask for every input, `concurrency` at a time; each answer is saved by `save_one` as it arrives.
 /// `on_progress(done, total)` after each category. A key/quota/network error stops the rest.
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     llm: LlmFn,
     inputs: Vec<Input>,
@@ -336,13 +351,14 @@ pub async fn run(
     base: Duration,
     save_one: SaveFn,
     on_progress: Arc<dyn Fn(usize, usize) + Send + Sync>,
+    team: &str,
 ) -> RunResult {
     let total = inputs.len();
     let queue = Arc::new(parking_lot::Mutex::new(inputs.into_iter().collect::<std::collections::VecDeque<_>>()));
     let result = Arc::new(parking_lot::Mutex::new(RunResult::default()));
     let finished = Arc::new(AtomicUsize::new(0));
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let system = system_prompt();
+    let system = system_prompt(team);
     let mut handles = vec![];
     for _ in 0..concurrency.clamp(1, 4) {
         let (queue, result, finished, stop, llm, scope, system, save_one, on_progress) =
@@ -430,6 +446,14 @@ mod tests {
     }
 
     #[test]
+    fn team_instructions_are_appended() {
+        assert!(!system_prompt("").contains("คำสั่งเพิ่มเติมจากทีม"));
+        let s = system_prompt(" เพิ่มผลกระทบต่อสาขา ");
+        assert!(s.contains("ห้ามใส่ชื่อคน") && s.ends_with("
+เพิ่มผลกระทบต่อสาขา"));
+    }
+
+    #[test]
     fn parses_answers_in_either_shape() {
         let a = parse(r#"```json
 {"summary":"หลุดบ่อยช่วงสัปดาห์ 2","symptoms":["เน็ตหลุด","- ต่อใหม่ได้"],"rootCause":"สายหลวม","resolution":"","prevention":"ตรวจสาย"}
@@ -466,6 +490,7 @@ mod tests {
             Duration::from_millis(1),
             Arc::new(move |i, a, t| save(&cn.lock(), i, &scope(), a, "godev1", t)),
             Arc::new(move |n, _| sn.store(n, Ordering::SeqCst)),
+            "",
         )
         .await;
         assert_eq!((r.done, r.failed, r.tokens_in), (1, 0, 900));
@@ -488,7 +513,7 @@ mod tests {
         inputs.push(inputs[0].clone());
         inputs.push(inputs[0].clone());
         let llm: LlmFn = Arc::new(|_, _| Box::pin(async { Err(AppError::from_status(401, "")) }));
-        let r = run(llm, inputs, scope(), 1, Duration::from_millis(1), Arc::new(|_, _, _| Ok(())), Arc::new(|_, _| {})).await;
+        let r = run(llm, inputs, scope(), 1, Duration::from_millis(1), Arc::new(|_, _, _| Ok(())), Arc::new(|_, _| {}), "").await;
         assert_eq!((r.done, r.failed), (0, 1));
         assert!(r.errors.last().unwrap().contains("อีก 2 หมวด"));
     }

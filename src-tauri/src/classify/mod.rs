@@ -150,18 +150,17 @@ pub struct ServiceCtx {
     pub cats: Vec<Cat>,
     pub codes: HashSet<String>,
     pub few_shot: Vec<(String, String)>,
+    /// the project's เกณฑ์ต้นเหตุ
+    pub cause_cfg: crate::cause_rules::CauseConfig,
 }
 
 impl ServiceCtx {
     pub fn cat(&self, code: &str) -> Option<&Cat> {
         self.cats.iter().find(|c| c.code == code)
     }
-    /// ต้นเหตุ for a ticket: the category's fixed one, else what the AI said
-    pub fn cause_for(&self, fields: Option<&Values>, ai: Option<&str>) -> Option<String> {
-        fields
-            .and_then(|f| self.cats.iter().find(|c| self.columns.iter().all(|col| c.values.get(col) == f.get(col))))
-            .and_then(|c| c.cause.clone())
-            .or_else(|| ai.map(str::to_string))
+    /// the fixed ต้นเหตุ of the category these values belong to
+    pub fn category_cause(&self, fields: Option<&Values>) -> Option<String> {
+        fields.and_then(|f| self.cats.iter().find(|c| self.columns.iter().all(|col| c.values.get(col) == f.get(col)))).and_then(|c| c.cause.clone())
     }
     pub fn code_of(&self, fields: &Values) -> Option<String> {
         self.cats.iter().find(|c| self.columns.iter().all(|col| c.values.get(col) == fields.get(col))).map(|c| c.code.clone())
@@ -171,13 +170,14 @@ impl ServiceCtx {
 /// Services that can be classified (they have at least one category), by name.
 pub fn load_services(conn: &Connection) -> AppResult<HashMap<String, ServiceCtx>> {
     let mut out = HashMap::new();
+    let cause_cfg = crate::cause_rules::load(conn);
     for s in taxonomy::list_services(conn)? {
         let rows = taxonomy::list_taxonomy(conn, &s.id)?;
         if rows.is_empty() {
             continue;
         }
         let cats: Vec<Cat> = rows.iter().map(Cat::from_row).collect();
-        let mut ctx = ServiceCtx { name: s.name.clone(), columns: s.columns.clone(), version: s.taxonomy_version, codes: cats.iter().map(|c| c.code.clone()).collect(), cats, few_shot: vec![] };
+        let mut ctx = ServiceCtx { name: s.name.clone(), columns: s.columns.clone(), version: s.taxonomy_version, codes: cats.iter().map(|c| c.code.clone()).collect(), cats, few_shot: vec![], cause_cfg: cause_cfg.clone() };
         // up to 5 latest human corrections of this service, as "text → code"
         let mut st = conn.prepare(
             "SELECT t.problem_text, c.fields_json FROM classifications c JOIN tickets t ON t.id = c.ticket_id
@@ -203,8 +203,11 @@ pub fn load_services(conn: &Connection) -> AppResult<HashMap<String, ServiceCtx>
 pub struct Item {
     pub ticket_id: String,
     pub ticket_no: String,
+    /// what the AI reads: the problem text + the chosen ต้นเหตุ context columns
     pub text: String,
     pub cache_key: String,
+    /// ต้นเหตุ decided by a rule on the source columns, if one matched
+    pub rule_cause: Option<String>,
 }
 
 pub struct BatchOutcome {
@@ -251,7 +254,7 @@ pub async fn call_with_retry(llm: &LlmFn, system: &str, user: &str, base: Durati
 
 /// Ask for one batch; missing/invalid rows are asked again once, then reported as errors.
 pub async fn ask_batch(llm: &LlmFn, svc: &ServiceCtx, items: &[Item], base: Duration, on_429: &(dyn Fn() + Send + Sync)) -> AppResult<BatchOutcome> {
-    let system = prompt::system_prompt(&svc.name, &svc.columns, &svc.cats, &svc.few_shot);
+    let system = prompt::system_prompt(&svc.name, &svc.columns, &svc.cats, &svc.few_shot, &svc.cause_cfg.instructions);
     let ids: Vec<String> = (1..=items.len()).map(|i| format!("r{i}")).collect();
     let mut out = BatchOutcome { answers: HashMap::new(), errors: vec![], tokens_in: 0, tokens_out: 0, cost: None };
     let mut ask: Vec<String> = ids.clone();
@@ -361,12 +364,14 @@ pub fn last_run(conn: &Connection, project_id: &str) -> AppResult<Option<Progres
 
 /// Tickets that still need the LLM: never classified, or flagged unknown_service whose service
 /// now exists. Rows of services without categories are left for later.
-pub fn pending(conn: &Connection, services: &HashMap<String, ServiceCtx>) -> AppResult<Vec<(String, String, String, String)>> {
+/// (ticket id, number, service, problem text, source-file row as JSON) of tickets still to classify.
+pub type Pending = (String, String, String, String, String);
+pub fn pending(conn: &Connection, services: &HashMap<String, ServiceCtx>) -> AppResult<Vec<Pending>> {
     let mut st = conn.prepare(
-        "SELECT t.id, t.ticket_no, t.service, t.problem_text FROM tickets t LEFT JOIN classifications c ON c.ticket_id = t.id
+        "SELECT t.id, t.ticket_no, t.service, t.problem_text, t.source_json FROM tickets t LEFT JOIN classifications c ON c.ticket_id = t.id
          WHERE c.ticket_id IS NULL OR c.source = 'unknown_service' ORDER BY t.date, t.ticket_no",
     )?;
-    let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?;
+    let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?)))?;
     let mut out = vec![];
     for r in rows {
         let r = r?;
@@ -419,13 +424,16 @@ pub async fn run(job: Job) {
             let mut p = shared.progress.lock();
             p.total = p.done + todo.len();
         }
-        for (ticket_id, ticket_no, service, text) in todo {
+        for (ticket_id, ticket_no, service, problem, source_json) in todo {
             let svc = &services[&service];
-            let key = cache::key(&service, &text, svc.version, &cfg.model);
+            let source: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&source_json).unwrap_or_default();
+            let rule_cause = svc.cause_cfg.rule_cause(&source);
+            let text = format!("{problem}{}", svc.cause_cfg.context_text(&source));
+            let key = cache::key(&service, &format!("{text}{}", svc.cause_cfg.key_extra()), svc.version, &cfg.model);
             if let Some(hit) = cache::get(&c, &key)? {
                 let conf = hit.confidence.unwrap_or(0.0);
                 let hit_vals = hit.fields_json.as_deref().and_then(|j| serde_json::from_str::<Values>(j).ok());
-                let cause = svc.cause_for(hit_vals.as_ref(), hit.cause.as_deref());
+                let cause = svc.cause_cfg.decide(rule_cause.clone(), svc.category_cause(hit_vals.as_ref()), hit.cause.clone());
                 write_answer(&c, &ticket_id, hit.fields_json.as_deref(), conf, hit.reason.as_deref().unwrap_or(""), cause.as_deref(), "cache", &cfg.model, svc.version)?;
                 let label = hit.fields_json.as_deref().and_then(|j| serde_json::from_str::<Values>(j).ok()).map(|v| svc.columns.iter().map(|c| v.get(c).cloned().unwrap_or_default()).collect::<Vec<_>>().join(" › ")).unwrap_or_else(|| "—".into());
                 let mut p = shared.progress.lock();
@@ -435,10 +443,10 @@ pub async fn run(job: Job) {
                 if low {
                     p.low += 1;
                 }
-                push_recent(&mut p, RecentItem { ticket_no, service: service.clone(), text: short(&text), category: label, low, cached: true });
+                push_recent(&mut p, RecentItem { ticket_no, service: service.clone(), text: short(&problem), category: label, low, cached: true });
                 continue;
             }
-            by_service.entry(service).or_default().push(Item { ticket_id, ticket_no, text, cache_key: key });
+            by_service.entry(service).or_default().push(Item { ticket_id, ticket_no, text, cache_key: key, rule_cause });
         }
         let mut q = VecDeque::new();
         let mut names: Vec<String> = by_service.keys().cloned().collect();
@@ -528,7 +536,7 @@ pub async fn run(job: Job) {
                             if let Some(a) = out.answers.get(&i) {
                                 let cat = a.code.as_deref().and_then(|code| svc.cat(code));
                                 let fields = cat.map(|c| serde_json::to_string(&c.values).unwrap_or_default());
-                                let cause = cat.and_then(|c| c.cause.clone()).or_else(|| a.cause.clone());
+                                let cause = svc.cause_cfg.decide(item.rule_cause.clone(), cat.and_then(|c| c.cause.clone()), a.cause.clone());
                                 let ok = write_answer(&c, &item.ticket_id, fields.as_deref(), a.confidence, &a.reason, cause.as_deref(), "ai", &cfg.model, svc.version)
                                     .and_then(|_| cache::put(&c, &item.cache_key, fields.as_deref(), a.confidence, &a.reason, a.cause.as_deref()));
                                 if ok.is_err() {
@@ -639,21 +647,25 @@ pub fn spread<T: Clone>(by_service: &[(String, Vec<T>)], n: usize) -> Vec<(Strin
 }
 
 /// Classify a sample without writing anything (SPEC §6.4 "ลองจัด 20 แถว").
-pub async fn trial(llm: &LlmFn, services: &HashMap<String, ServiceCtx>, sample: Vec<(String, String, String)>, cfg: &JobConfig) -> TrialResult {
+/// (ticket number, text for the AI, ต้นเหตุ from a rule)
+pub type TrialRow = (String, String, Option<String>);
+/// (service, ticket number, text for the AI, ต้นเหตุ from a rule)
+pub type TrialSample = (String, String, String, Option<String>);
+pub async fn trial(llm: &LlmFn, services: &HashMap<String, ServiceCtx>, sample: Vec<TrialSample>, cfg: &JobConfig) -> TrialResult {
     let t = Instant::now();
     let mut res = TrialResult { items: vec![], tokens_in: 0, tokens_out: 0, cost: None, elapsed_ms: 0 };
-    let mut groups: Vec<(String, Vec<(String, String)>)> = vec![];
-    for (service, ticket_no, text) in sample {
+    let mut groups: Vec<(String, Vec<TrialRow>)> = vec![];
+    for (service, ticket_no, text, rule) in sample {
         match groups.iter_mut().find(|g| g.0 == service) {
-            Some(g) => g.1.push((ticket_no, text)),
-            None => groups.push((service, vec![(ticket_no, text)])),
+            Some(g) => g.1.push((ticket_no, text, rule)),
+            None => groups.push((service, vec![(ticket_no, text, rule)])),
         }
     }
     let noop = || {};
     for (service, items) in groups {
         let svc = &services[&service];
         for chunk in items.chunks(cfg.batch_size.max(1)) {
-            let batch: Vec<Item> = chunk.iter().map(|(no, text)| Item { ticket_id: String::new(), ticket_no: no.clone(), text: text.clone(), cache_key: String::new() }).collect();
+            let batch: Vec<Item> = chunk.iter().map(|(no, text, rule)| Item { ticket_id: String::new(), ticket_no: no.clone(), text: text.clone(), cache_key: String::new(), rule_cause: rule.clone() }).collect();
             match ask_batch(llm, svc, &batch, cfg.backoff_base, &noop).await {
                 Ok(out) => {
                     res.tokens_in += out.tokens_in;
@@ -670,7 +682,7 @@ pub async fn trial(llm: &LlmFn, services: &HashMap<String, ServiceCtx>, sample: 
                             category: a.and_then(|a| a.code.as_deref()).and_then(|c| svc.cat(c)).map(|c| c.label(&svc.columns)),
                             confidence: a.map(|a| a.confidence),
                             reason: a.map(|a| a.reason.clone()),
-                            cause: a.and_then(|a| a.code.as_deref().and_then(|c| svc.cat(c)).and_then(|c| c.cause.clone()).or_else(|| a.cause.clone())),
+                            cause: svc.cause_cfg.decide(item.rule_cause.clone(), a.and_then(|a| a.code.as_deref()).and_then(|c| svc.cat(c)).and_then(|c| c.cause.clone()), a.and_then(|a| a.cause.clone())),
                             low: a.is_none_or_low(cfg.low_threshold),
                             error: a.is_none().then(|| "AI ตอบไม่ถูกรูปแบบ".to_string()),
                         });

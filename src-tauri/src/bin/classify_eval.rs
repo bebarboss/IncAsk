@@ -81,7 +81,7 @@ async fn main() {
         for (svc_name, rows) in by {
             let svc = &services[svc_name];
             for chunk in rows.chunks(cfg.batch_size) {
-                let items: Vec<Item> = chunk.iter().map(|r| Item { ticket_id: String::new(), ticket_no: r.ticket_no.clone(), text: r.problem_text.clone(), cache_key: String::new() }).collect();
+                let items: Vec<Item> = chunk.iter().map(|r| Item { ticket_id: String::new(), ticket_no: r.ticket_no.clone(), text: r.problem_text.clone(), cache_key: String::new(), rule_cause: None }).collect();
                 batches += 1;
                 match classify::ask_batch(&llm, svc, &items, cfg.backoff_base, &noop).await {
                     Ok(out) => {

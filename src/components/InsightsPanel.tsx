@@ -24,6 +24,12 @@ export function InsightsPanel({ projectId, from, to }: { projectId: string; from
   const [last, setLast] = useState<InsightRun | null>(null);
   const [open, setOpen] = useState<Record<string, boolean>>({});
   const [showAll, setShowAll] = useState(false);
+  const [team, setTeam] = useState<{ text: string; saved: string } | null>(null);
+  useEffect(() => { api.getPref(projectId, "insight_instructions").then((v) => setTeam({ text: v ?? "", saved: v ?? "" })).catch(() => setTeam({ text: "", saved: "" })); }, [projectId]);
+  const saveTeam = async () => {
+    if (!team) return;
+    try { await api.setPref(projectId, "insight_instructions", team.text.trim()); setTeam({ text: team.text.trim(), saved: team.text.trim() }); app.toast("✓ บันทึกคำสั่งแล้ว · ใช้ตอนวิเคราะห์ครั้งถัดไป"); } catch (e) { app.toast(errMsg(e)); }
+  };
   const SHOW = 8;
 
   const load = useCallback(() => {
@@ -76,6 +82,18 @@ export function InsightsPanel({ projectId, from, to }: { projectId: string; from
           {cats.length > missing.length && <button className="btn" disabled={!!busy} onClick={() => analyze(null, false)}><RefreshCw size={15} strokeWidth={2} aria-hidden="true" />วิเคราะห์ใหม่ทั้งหมด</button>}
         </div>
       </div>
+      {team && (
+        <details className="ins-team" open={!!team.saved}>
+          <summary>คำสั่งเพิ่มเติมตอนวิเคราะห์{team.saved ? " · ตั้งไว้แล้ว" : ""}</summary>
+          <textarea className="input" rows={4} aria-label="คำสั่งเพิ่มเติมตอนวิเคราะห์" value={team.text} onChange={(e) => setTeam({ ...team, text: e.target.value })}
+            placeholder={"ตัวอย่าง:\n- เพิ่มผลกระทบต่อสาขา และจำนวนสาขาที่เจอซ้ำ\n- บอกว่าควรแก้ที่ระบบหรือที่คู่มือ\n- เขียนให้ผู้บริหารอ่านเข้าใจใน 1 นาที"}
+            style={{ resize: "vertical", lineHeight: 1.7, fontSize: 14, marginTop: 8 }} />
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginTop: 6 }}>
+            <span className="field-hint">ส่งไปพร้อม prompt ทุกหมวด · ผลเดิมไม่เปลี่ยน กด "วิเคราะห์ใหม่" เพื่อใช้คำสั่งนี้</span>
+            <button className="btn" disabled={team.text.trim() === team.saved} onClick={saveTeam}>บันทึกคำสั่ง</button>
+          </div>
+        </details>
+      )}
       {busy && (
         <div style={{ display: "flex", flexDirection: "column", gap: 6 }} role="status">
           <span style={{ fontSize: 13 }}>กำลังวิเคราะห์… {fmtInt(busy.done)}/{fmtInt(busy.total)} หมวด</span>

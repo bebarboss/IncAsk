@@ -585,11 +585,13 @@ pub async fn classify_trial(app: AppHandle, project_id: String, path: String, sh
         let p = ingest::load(std::path::Path::new(&path), sheet.as_deref())?;
         let (order, _) = ingest::date_order_for(&p, &roles, date_order)?;
         let (recs, _) = ingest::build_records(&p, &roles, order)?;
-        let mut by: Vec<(String, Vec<(String, String)>)> = vec![];
+        let rules = crate::cause_rules::load(&conn);
+        let mut by: Vec<(String, Vec<classify::TrialRow>)> = vec![];
         for r in recs.into_iter().filter(|r| services.contains_key(&r.service)) {
+            let item = (r.ticket_no.clone(), format!("{}{}", r.problem_text, rules.context_text(&r.source)), rules.rule_cause(&r.source));
             match by.iter_mut().find(|g| g.0 == r.service) {
-                Some(g) => g.1.push((r.ticket_no, r.problem_text)),
-                None => by.push((r.service.clone(), vec![(r.ticket_no, r.problem_text)])),
+                Some(g) => g.1.push(item),
+                None => by.push((r.service.clone(), vec![item])),
             }
         }
         // take rows from across the file, not just its first lines
@@ -600,7 +602,7 @@ pub async fn classify_trial(app: AppHandle, project_id: String, path: String, sh
         if by.is_empty() {
             return Err(AppError::new("no_rows", "ไม่มีแถวของเซอร์วิสที่มีหมวดหมู่ให้ลองจัด"));
         }
-        let sample: Vec<(String, String, String)> = classify::spread(&by, 20).into_iter().map(|(s, (no, t))| (s, no, t)).collect();
+        let sample: Vec<classify::TrialSample> = classify::spread(&by, 20).into_iter().map(|(s, (no, t, rule))| (s, no, t, rule)).collect();
         let cfg = job_config(&state, &conn);
         let url = state.settings.lock().chat_url();
         (services, sample, cfg, url)
@@ -744,6 +746,24 @@ pub fn list_insights(state: S<'_>, project_id: String, from: String, to: String)
     crate::insight::list(&open_project(&state, &project_id)?, &from, &to)
 }
 
+// ------------------------------------------------------------------ เกณฑ์ต้นเหตุ
+
+#[tauri::command]
+pub fn get_cause_config(state: S<'_>, project_id: String) -> AppResult<crate::cause_rules::CauseConfig> {
+    Ok(crate::cause_rules::load(&open_project(&state, &project_id)?))
+}
+
+#[tauri::command]
+pub fn save_cause_config(state: S<'_>, project_id: String, config: crate::cause_rules::CauseConfig) -> AppResult<crate::cause_rules::CauseConfig> {
+    crate::cause_rules::save(&open_project(&state, &project_id)?, &config)
+}
+
+/// Re-decide ต้นเหตุ of the tickets already classified from the saved rules — no AI call.
+#[tauri::command]
+pub fn apply_cause_rules(state: S<'_>, project_id: String, dry_run: bool) -> AppResult<crate::cause_rules::ApplyResult> {
+    crate::cause_rules::apply_existing(&mut open_project(&state, &project_id)?, dry_run)
+}
+
 #[tauri::command]
 pub fn insight_categories(state: S<'_>, project_id: String, from: String, to: String) -> AppResult<Vec<crate::insight::CatCount>> {
     crate::insight::categories(&open_project(&state, &project_id)?, &from, &to)
@@ -763,14 +783,15 @@ struct InsightProgress {
 pub async fn analyze_categories(app: AppHandle, project_id: String, scope: Scope, only: Option<Vec<crate::insight::CatKey>>, missing_only: bool) -> AppResult<crate::insight::RunResult> {
     let state = app.state::<AppState>();
     let key = secrets::require_key()?;
-    let (inputs, cfg, url) = {
+    let (inputs, cfg, url, team) = {
         let conn = open_project(&state, &project_id)?;
         let mut inputs = crate::insight::gather(&conn, &scope, only.as_deref())?;
         if missing_only {
             let have = crate::insight::list(&conn, &scope.from, &scope.to)?;
             inputs.retain(|i| !have.iter().any(|h| h.service == i.key.service && h.values == i.key.values));
         }
-        (inputs, job_config(&state, &conn), state.settings.lock().chat_url())
+        let team = crate::db::get_pref(&conn, "insight_instructions")?.unwrap_or_default();
+        (inputs, job_config(&state, &conn), state.settings.lock().chat_url(), team)
     };
     if inputs.is_empty() {
         return Ok(crate::insight::RunResult::default());
@@ -791,6 +812,7 @@ pub async fn analyze_categories(app: AppHandle, project_id: String, scope: Scope
         Arc::new(move |done, total| {
             let _ = app2.emit("insight://progress", InsightProgress { project_id: pid.clone(), done, total });
         }),
+        &team,
     )
     .await)
 }

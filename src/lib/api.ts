@@ -143,6 +143,11 @@ export interface Backend {
   exportHtml(projectId: string, scope: ExportScope, path: string): Promise<number>;
   /** Excel รายงานวิเคราะห์ (days / weeks / months per category); returns tickets counted */
   exportAnalysis(projectId: string, scope: ExportScope, path: string): Promise<number>;
+  // คำสั่งถึง AI / เกณฑ์ต้นเหตุ
+  getCauseConfig(projectId: string): Promise<import("./types").CauseConfig>;
+  saveCauseConfig(projectId: string, config: import("./types").CauseConfig): Promise<import("./types").CauseConfig>;
+  /** re-decide ต้นเหตุ of classified tickets from the rules (no AI); dryRun only counts */
+  applyCauseRules(projectId: string, dryRun: boolean): Promise<import("./types").CauseApplyResult>;
   // สรุปวิเคราะห์รายหมวดด้วย AI
   listInsights(projectId: string, from: string, to: string): Promise<import("./types").Insight[]>;
   /** categories with tickets in the period (largest first) */
@@ -263,6 +268,9 @@ function createTauriBackend(): Backend {
     exportHtml: (projectId, scope, path) => call("export_html", { projectId, scope, path }),
     exportAnalysis: (projectId, scope, path) => call("export_analysis", { projectId, scope, path }),
     listInsights: (projectId, from, to) => call("list_insights", { projectId, from, to }),
+    getCauseConfig: (projectId) => call("get_cause_config", { projectId }),
+    saveCauseConfig: (projectId, config) => call("save_cause_config", { projectId, config }),
+    applyCauseRules: (projectId, dryRun) => call("apply_cause_rules", { projectId, dryRun }),
     insightCategories: (projectId, from, to) => call("insight_categories", { projectId, from, to }),
     analyzeCategories: (projectId, scope, only, missingOnly) => call("analyze_categories", { projectId, scope, only, missingOnly }),
     revealFile: (path) => call("reveal_file", { path }),

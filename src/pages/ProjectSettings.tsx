@@ -7,10 +7,12 @@ import { EmptyState } from "../components/ui";
 import { ColorPicker, DeleteProjectDialog } from "../components/ProjectDialogs";
 import { TaxonomyEditor } from "../components/TaxonomyEditor";
 import { PatternsEditor } from "../components/PatternsEditor";
+import { AiInstructions } from "../components/AiInstructions";
 
-type Section = "taxonomy" | "patterns" | "columns" | "display" | "share";
+type Section = "taxonomy" | "ai" | "patterns" | "columns" | "display" | "share";
 const SECTIONS: [Section, string][] = [
   ["taxonomy", "เซอร์วิสและหมวดหมู่"],
+  ["ai", "คำสั่งถึง AI และต้นเหตุ"],
   ["patterns", "รูปแบบรีพอร์ต"],
   ["columns", "คอลัมน์ผลลัพธ์"],
   ["display", "สีและการแสดงผล"],
@@ -31,6 +33,7 @@ export default function ProjectSettingsPage({ project }: { project: Project }) {
         <div className="settings-main">
           {section === "taxonomy" && <TaxonomyEditor project={project} />}
           {section === "share" && <ProjectIdentity project={project} />}
+          {section === "ai" && <AiInstructions project={project} />}
           {section === "patterns" && <PatternsEditor project={project} />}
           {section === "display" && <DisplaySettings project={project} />}
           {section === "columns" && (

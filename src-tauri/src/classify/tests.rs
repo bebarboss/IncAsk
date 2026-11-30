@@ -214,7 +214,7 @@ async fn trial_spreads_over_services_and_writes_nothing() {
     let picked = spread(&by, 5);
     assert_eq!(picked.iter().filter(|(s, _)| s == "IPTV").count(), 1);
     assert_eq!(picked.len(), 5);
-    let sample: Vec<(String, String, String)> = picked.into_iter().filter(|(s, _)| services.contains_key(s)).map(|(s, (no, t))| (s, no, t)).collect();
+    let sample: Vec<TrialSample> = picked.into_iter().filter(|(s, _)| services.contains_key(s)).map(|(s, (no, t))| (s, no, t, None)).collect();
     let r = trial(&fake_llm(Arc::new(AtomicU32::new(0)), 0), &services, sample, &cfg()).await;
     assert_eq!(r.items.len(), 4);
     assert_eq!(r.items[0].category.as_deref(), Some("การเชื่อมต่อ › เน็ตหลุด"));

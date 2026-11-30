@@ -201,6 +201,7 @@ export function createMockBackend(): Backend {
   const listeners = new Map<string, Set<Listener>>();
   const emit = <E extends EventName>(e: E, p: EventMap[E]) => listeners.get(e)?.forEach((cb) => cb(p));
   const insights: (import("./types").Insight & { projectId: string })[] = [];
+  const causeCfg: Record<string, import("./types").CauseConfig> = {};
   const params = new URLSearchParams(typeof location !== "undefined" ? location.search : "");
   const gatewayDown = params.get("gateway") === "down";
 
@@ -748,6 +749,34 @@ export function createMockBackend(): Backend {
     },
     exportHtml: async () => { await wait(700); return 512_000; },
     listInsights: async (projectId, from, to) => clone(insights.filter((i) => i.projectId === projectId && i.from === from && i.to === to).map(({ projectId: _p, ...i }) => i)),
+    getCauseConfig: async (projectId) => clone(causeCfg[projectId] ?? { instructions: "", contextCols: [], rules: [], categoryFirst: true }),
+    saveCauseConfig: async (projectId, config) => {
+      await wait(120);
+      config.rules.forEach((r, i) => {
+        if (!r.col) throw { code: "invalid_rule", message: `กฎข้อ ${i + 1}: เลือกคอลัมน์ก่อน` };
+        if (r.op !== "empty" && !r.value.trim()) throw { code: "invalid_rule", message: `กฎข้อ ${i + 1}: ใส่ค่าที่จะเทียบ` };
+      });
+      causeCfg[projectId] = { ...clone(config), instructions: config.instructions.trim() };
+      return clone(causeCfg[projectId]);
+    },
+    applyCauseRules: async (projectId, dryRun) => {
+      await wait(150);
+      const cfg = causeCfg[projectId];
+      const d = lazy(projectId);
+      const res = { changed: 0, byRule: (cfg?.rules ?? []).map(() => 0), skippedHuman: 0 };
+      for (const t of d.tickets) {
+        if (["error", "unknown_service", "pending"].includes(t.source)) continue;
+        const i = (cfg?.rules ?? []).findIndex((r) => {
+          const v = String(t.sourceRow[r.col] ?? "").trim().toLowerCase(), w = r.value.trim().toLowerCase();
+          return r.op === "eq" ? v === w : r.op === "contains" ? !!w && v.includes(w) : r.op === "starts" ? !!w && v.startsWith(w) : !v;
+        });
+        if (i >= 0) res.byRule[i]++;
+        if (t.editedBy) { res.skippedHuman++; continue; }
+        const next = i >= 0 ? cfg!.rules[i].cause : t.aiCause ?? t.cause ?? null;
+        if (next !== (t.cause ?? null)) { res.changed++; if (!dryRun) { t.aiCause ??= t.cause ?? null; t.cause = next; } }
+      }
+      return res;
+    },
     insightCategories: async (projectId, from, to) => {
       const d = lazy(projectId);
       const m = new Map<string, { service: string; values: Record<string, string>; label: string; cause: string | null; count: number }>();

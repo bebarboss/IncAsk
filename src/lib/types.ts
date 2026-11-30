@@ -464,3 +464,27 @@ export interface InsightProgress {
   done: number;
   total: number;
 }
+
+// ------------------------------------------------------------------ คำสั่งถึง AI / เกณฑ์ต้นเหตุ
+
+export interface CauseRule {
+  col: string;
+  op: "eq" | "contains" | "starts" | "empty";
+  value: string;
+  cause: string;
+}
+
+export interface CauseConfig {
+  /** free text sent with the classification prompt */
+  instructions: string;
+  /** source columns sent with each ticket */
+  contextCols: string[];
+  rules: CauseRule[];
+  categoryFirst: boolean;
+}
+
+export interface CauseApplyResult {
+  changed: number;
+  byRule: number[];
+  skippedHuman: number;
+}

@@ -1,6 +1,7 @@
 //! IncAsk — classify incident/ticket files with the company LLM Gateway, summarise as a pivot.
 //! Sibling app of DocAsk: same shell, Gateway client, key storage and redaction.
 
+pub mod cause_rules;
 pub mod classify;
 pub mod commands;
 pub mod config;
@@ -108,6 +109,9 @@ pub fn run() {
             commands::export_analysis,
             commands::list_insights,
             commands::insight_categories,
+            commands::get_cause_config,
+            commands::save_cause_config,
+            commands::apply_cause_rules,
             commands::analyze_categories,
             commands::reveal_file,
             commands::inspect_incask,
