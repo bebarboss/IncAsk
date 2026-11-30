@@ -18,6 +18,8 @@ pub const OPS: [&str; 4] = ["eq", "contains", "starts", "empty"];
 const MAX_RULES: usize = 50;
 const MAX_INSTRUCTIONS: usize = 3000;
 const CONTEXT_CHARS: usize = 300;
+const MAX_FIELDS: usize = 10;
+const MAX_VALUE: usize = 200;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -42,11 +44,39 @@ pub struct CauseConfig {
     pub rules: Vec<Rule>,
     /// a category's fixed cause comes before the AI's answer (else after it)
     pub category_first: bool,
+    /// คอลัมน์เพิ่มเติม: extra result columns filled by rules and/or the AI
+    pub fields: Vec<ExtraField>,
 }
+
+/// One extra result column ("verify", "ผลกระทบ", …). Rules on source columns are checked first;
+/// when none matches, the AI answers (`ai`) following `instruction`, or `default` is used.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ExtraField {
+    pub name: String,
+    pub rules: Vec<FieldRule>,
+    pub ai: bool,
+    /// what the AI should put in this column (AI mode)
+    pub instruction: String,
+    /// value when no rule matches (rule mode), or when the AI leaves it out
+    pub default: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FieldRule {
+    pub col: String,
+    pub op: String,
+    pub value: String,
+    pub output: String,
+}
+
+/// name → value
+pub type Extra = std::collections::BTreeMap<String, String>;
 
 impl Default for CauseConfig {
     fn default() -> Self {
-        CauseConfig { instructions: String::new(), context_cols: vec![], rules: vec![], category_first: true }
+        CauseConfig { instructions: String::new(), context_cols: vec![], rules: vec![], category_first: true, fields: vec![] }
     }
 }
 
@@ -58,18 +88,42 @@ fn text_of(v: Option<&Value>) -> String {
     }
 }
 
+/// One condition on a source column. `value` may list alternatives with "|" ("incident|inc").
+pub fn cond_matches(col: &str, op: &str, value: &str, source: &Map<String, Value>) -> bool {
+    let cell = text_of(source.get(col)).to_lowercase();
+    if op == "empty" {
+        return cell.is_empty();
+    }
+    value.split('|').map(|w| w.trim().to_lowercase()).filter(|w| !w.is_empty()).any(|want| match op {
+        "eq" => cell == want,
+        "contains" => cell.contains(&want),
+        "starts" => cell.starts_with(&want),
+        _ => false,
+    })
+}
+
 impl Rule {
     pub fn matches(&self, source: &Map<String, Value>) -> bool {
-        let cell = text_of(source.get(&self.col)).to_lowercase();
-        let want = self.value.trim().to_lowercase();
-        match self.op.as_str() {
-            "eq" => cell == want,
-            "contains" => !want.is_empty() && cell.contains(&want),
-            "starts" => !want.is_empty() && cell.starts_with(&want),
-            "empty" => cell.is_empty(),
-            _ => false,
-        }
+        cond_matches(&self.col, &self.op, &self.value, source)
     }
+}
+
+impl ExtraField {
+    pub fn rule_value(&self, source: &Map<String, Value>) -> Option<String> {
+        self.rules.iter().find(|r| cond_matches(&r.col, &r.op, &r.value, source)).map(|r| r.output.clone())
+    }
+}
+
+/// Clean an AI answer for one extra column: text only, one line, at most MAX_VALUE chars.
+pub fn clean_value(v: &Value) -> Option<String> {
+    let s = match v {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        _ => return None,
+    };
+    let s: String = s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(MAX_VALUE).collect();
+    (!s.is_empty()).then_some(s)
 }
 
 impl CauseConfig {
@@ -100,12 +154,32 @@ impl CauseConfig {
             format!("\nข้อมูลประกอบต้นเหตุ: {}", parts.join("; "))
         }
     }
+    /// the extra columns the AI is asked to fill
+    pub fn ai_fields(&self) -> Vec<&ExtraField> {
+        self.fields.iter().filter(|f| f.ai).collect()
+    }
+    /// Values of every extra column: rule › AI answer › default.
+    pub fn decide_extra(&self, source: &Map<String, Value>, ai: &Extra) -> Extra {
+        let mut out = Extra::new();
+        for f in &self.fields {
+            let v = f.rule_value(source).or_else(|| if f.ai { ai.get(&f.name).cloned() } else { None }).unwrap_or_else(|| f.default.clone());
+            if !v.is_empty() {
+                out.insert(f.name.clone(), v);
+            }
+        }
+        out
+    }
     /// Part of the cache key: answers given under other instructions/columns are not reused.
     pub fn key_extra(&self) -> String {
-        if self.instructions.trim().is_empty() && self.context_cols.is_empty() {
+        let ai: Vec<String> = self.ai_fields().iter().map(|f| format!("{}\u{2}{}", f.name, f.instruction.trim())).collect();
+        if self.instructions.trim().is_empty() && self.context_cols.is_empty() && ai.is_empty() {
             return String::new();
         }
-        let h = Sha256::digest(format!("{}\n{}", self.instructions.trim(), self.context_cols.join("\u{1}")).as_bytes());
+        let mut raw = format!("{}\n{}", self.instructions.trim(), self.context_cols.join("\u{1}"));
+        if !ai.is_empty() {
+            raw.push_str(&format!("\nfields:{}", ai.join("\u{1}")));
+        }
+        let h = Sha256::digest(raw.as_bytes());
         format!("\ncause-rules:{}", &hex::encode(h)[..16])
     }
 }
@@ -143,12 +217,84 @@ pub fn save(conn: &Connection, cfg: &CauseConfig) -> AppResult<CauseConfig> {
             return Err(AppError::new("invalid_rule", format!("กฎข้อ {n}: เลือกต้นเหตุ")));
         }
     }
+    if c.fields.len() > MAX_FIELDS {
+        return Err(AppError::new("too_many", format!("เพิ่มคอลัมน์ได้ไม่เกิน {MAX_FIELDS} คอลัมน์")));
+    }
+    let mut names = std::collections::HashSet::new();
+    for f in c.fields.iter_mut() {
+        f.name = f.name.split_whitespace().collect::<Vec<_>>().join(" ");
+        f.instruction = f.instruction.trim().to_string();
+        f.default = f.default.trim().to_string();
+        let name = f.name.clone();
+        if name.is_empty() {
+            return Err(AppError::new("invalid_field", "ตั้งชื่อคอลัมน์เพิ่มเติมก่อน"));
+        }
+        if name.chars().count() > 60 || !names.insert(name.to_lowercase()) {
+            return Err(AppError::new("invalid_field", format!("ชื่อคอลัมน์ \"{name}\" ซ้ำหรือยาวเกิน 60 ตัวอักษร")));
+        }
+        if f.ai && f.instruction.is_empty() {
+            return Err(AppError::new("invalid_field", format!("คอลัมน์ \"{name}\": บอก AI ว่าต้องใส่อะไร")));
+        }
+        if f.instruction.chars().count() > MAX_INSTRUCTIONS {
+            return Err(AppError::new("too_long", format!("คำสั่งของคอลัมน์ \"{name}\" ยาวเกิน {MAX_INSTRUCTIONS} ตัวอักษร")));
+        }
+        if f.rules.len() > MAX_RULES {
+            return Err(AppError::new("too_many", format!("คอลัมน์ \"{name}\": ตั้งกฎได้ไม่เกิน {MAX_RULES} ข้อ")));
+        }
+        for (i, r) in f.rules.iter_mut().enumerate() {
+            r.col = r.col.trim().to_string();
+            r.value = r.value.trim().to_string();
+            r.output = r.output.trim().to_string();
+            let n = i + 1;
+            if r.col.is_empty() {
+                return Err(AppError::new("invalid_rule", format!("คอลัมน์ \"{name}\" กฎข้อ {n}: เลือกคอลัมน์ก่อน")));
+            }
+            if !OPS.contains(&r.op.as_str()) {
+                return Err(AppError::new("invalid_rule", format!("คอลัมน์ \"{name}\" กฎข้อ {n}: เงื่อนไขไม่ถูกต้อง")));
+            }
+            if r.op != "empty" && r.value.is_empty() {
+                return Err(AppError::new("invalid_rule", format!("คอลัมน์ \"{name}\" กฎข้อ {n}: ใส่ค่าที่จะเทียบ")));
+            }
+        }
+    }
     crate::db::set_pref(conn, PREF, &serde_json::to_string(&c)?)?;
     Ok(c)
 }
 
-/// (ticket id, service, source json, fields json, ai cause, cause, edited by)
-type Classified = (String, String, String, Option<String>, Option<String>, Option<String>, Option<String>);
+/// The extra columns' values as stored: `human` (values a person typed) wins over `decided`.
+pub fn merge_human(decided: &Extra, human: &Extra) -> Extra {
+    let mut out = decided.clone();
+    for (k, v) in human {
+        if v.is_empty() {
+            out.remove(k);
+        } else {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    out
+}
+
+pub fn parse_extra(json: Option<&str>) -> Extra {
+    json.and_then(|j| serde_json::from_str(j).ok()).unwrap_or_default()
+}
+
+/// `None` for an empty map, so the column stays NULL
+pub fn extra_json(e: &Extra) -> Option<String> {
+    (!e.is_empty()).then(|| serde_json::to_string(e).unwrap_or_default())
+}
+
+struct Classified {
+    id: String,
+    service: String,
+    source: String,
+    fields: Option<String>,
+    ai_cause: Option<String>,
+    cause: Option<String>,
+    edited_by: Option<String>,
+    extra: Option<String>,
+    ai_extra: Option<String>,
+    human_extra: Option<String>,
+}
 
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -157,44 +303,80 @@ pub struct ApplyResult {
     pub changed: usize,
     /// tickets each rule decided (same order as the rules)
     pub by_rule: Vec<usize>,
-    /// tickets a person edited — left alone
+    /// tickets a person edited — ต้นเหตุ left alone
     pub skipped_human: usize,
+    /// tickets whose extra columns changed
+    pub extra_changed: usize,
+    /// per extra column: tickets that got a value from a rule
+    pub by_field: Vec<usize>,
 }
 
-/// Re-decide ต้นเหตุ for every classified ticket from the rules, the category's fixed cause and the
-/// AI's earlier answer — no AI call. Tickets a person edited are left alone. `dry_run` only counts.
+/// Re-decide ต้นเหตุ and the extra columns for every classified ticket from the rules, the
+/// category's fixed cause and the AI's earlier answers — no AI call. A ต้นเหตุ a person set is left
+/// alone, and so is any extra value a person typed. `dry_run` only counts.
 pub fn apply_existing(conn: &mut Connection, dry_run: bool) -> AppResult<ApplyResult> {
     let cfg = load(conn);
     let services = crate::classify::load_services(conn)?;
     let rows: Vec<Classified> = {
         let mut st = conn.prepare(
-            "SELECT t.id, t.service, t.source_json, c.fields_json, c.ai_cause, c.cause, c.edited_by FROM tickets t JOIN classifications c ON c.ticket_id = t.id
+            "SELECT t.id, t.service, t.source_json, c.fields_json, c.ai_cause, c.cause, c.edited_by, c.extra_json, c.ai_extra_json, c.human_extra_json
+             FROM tickets t JOIN classifications c ON c.ticket_id = t.id
              WHERE c.source NOT IN ('error', 'unknown_service')",
         )?;
-        let v = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?.collect::<Result<_, _>>()?;
+        let v = st
+            .query_map([], |r| {
+                Ok(Classified {
+                    id: r.get(0)?,
+                    service: r.get(1)?,
+                    source: r.get(2)?,
+                    fields: r.get(3)?,
+                    ai_cause: r.get(4)?,
+                    cause: r.get(5)?,
+                    edited_by: r.get(6)?,
+                    extra: r.get(7)?,
+                    ai_extra: r.get(8)?,
+                    human_extra: r.get(9)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
         v
     };
-    let mut res = ApplyResult { by_rule: vec![0; cfg.rules.len()], ..Default::default() };
+    let mut res = ApplyResult { by_rule: vec![0; cfg.rules.len()], by_field: vec![0; cfg.fields.len()], ..Default::default() };
     let tx = conn.transaction()?;
     {
         let mut up = tx.prepare("UPDATE classifications SET cause = ?1 WHERE ticket_id = ?2")?;
-        for (id, service, src, fields, ai, cur, edited_by) in rows {
-            let source: Map<String, Value> = serde_json::from_str(&src).unwrap_or_default();
+        let mut up_extra = tx.prepare("UPDATE classifications SET extra_json = ?1 WHERE ticket_id = ?2")?;
+        for row in rows {
+            let source: Map<String, Value> = serde_json::from_str(&row.source).unwrap_or_default();
+            // extra columns
+            for (i, f) in cfg.fields.iter().enumerate() {
+                if f.rule_value(&source).is_some() {
+                    res.by_field[i] += 1;
+                }
+            }
+            let extra = merge_human(&cfg.decide_extra(&source, &parse_extra(row.ai_extra.as_deref())), &parse_extra(row.human_extra.as_deref()));
+            if extra != parse_extra(row.extra.as_deref()) {
+                res.extra_changed += 1;
+                if !dry_run {
+                    up_extra.execute(params![extra_json(&extra), row.id])?;
+                }
+            }
+            // ต้นเหตุ
             let idx = cfg.rule_index(&source);
             if let Some(i) = idx {
                 res.by_rule[i] += 1;
             }
-            if edited_by.is_some() {
+            if row.edited_by.is_some() {
                 res.skipped_human += 1;
                 continue;
             }
-            let values = fields.as_deref().and_then(|j| serde_json::from_str::<crate::taxonomy::Values>(j).ok());
-            let cat = services.get(&service).and_then(|s| s.category_cause(values.as_ref()));
-            let new = cfg.decide(idx.map(|i| cfg.rules[i].cause.clone()), cat, ai);
-            if new != cur {
+            let values = row.fields.as_deref().and_then(|j| serde_json::from_str::<crate::taxonomy::Values>(j).ok());
+            let cat = services.get(&row.service).and_then(|s| s.category_cause(values.as_ref()));
+            let new = cfg.decide(idx.map(|i| cfg.rules[i].cause.clone()), cat, row.ai_cause);
+            if new != row.cause {
                 res.changed += 1;
                 if !dry_run {
-                    up.execute(params![new, id])?;
+                    up.execute(params![new, row.id])?;
                 }
             }
         }
@@ -205,6 +387,46 @@ pub fn apply_existing(conn: &mut Connection, dry_run: bool) -> AppResult<ApplyRe
         tx.commit()?;
     }
     Ok(res)
+}
+
+/// A person sets one extra column of some tickets; an empty value clears what they typed (the
+/// rule / AI value comes back).
+pub fn set_extra(conn: &mut Connection, ticket_ids: &[String], name: &str, value: &str) -> AppResult<usize> {
+    let cfg = load(conn);
+    if !cfg.fields.iter().any(|f| f.name == name) {
+        return Err(AppError::new("invalid_field", format!("ไม่มีคอลัมน์ \"{name}\" ในตั้งค่าโปรเจกต์")));
+    }
+    let value: String = value.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(MAX_VALUE).collect();
+    let tx = conn.transaction()?;
+    let mut n = 0;
+    for id in ticket_ids {
+        let row: Option<(String, Option<String>, Option<String>)> = tx
+            .query_row(
+                "SELECT t.source_json, c.ai_extra_json, c.human_extra_json FROM tickets t JOIN classifications c ON c.ticket_id = t.id
+                 WHERE t.id = ?1 AND c.source NOT IN ('error', 'unknown_service')",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .ok();
+        let Some((src, ai, human)) = row else { continue };
+        let source: Map<String, Value> = serde_json::from_str(&src).unwrap_or_default();
+        let mut human = parse_extra(human.as_deref());
+        if value.is_empty() {
+            human.remove(name);
+        } else {
+            human.insert(name.to_string(), value.clone());
+        }
+        let extra = merge_human(&cfg.decide_extra(&source, &parse_extra(ai.as_deref())), &human);
+        n += tx.execute(
+            "UPDATE classifications SET extra_json = ?1, human_extra_json = ?2 WHERE ticket_id = ?3",
+            params![extra_json(&extra), extra_json(&human), id],
+        )?;
+    }
+    tx.commit()?;
+    if n == 0 && !ticket_ids.is_empty() {
+        return Err(AppError::new("not_classified", "ทิกเก็ตนี้ยังไม่ได้จัดหมวด — จัดหมวดก่อนแล้วค่อยแก้"));
+    }
+    Ok(n)
 }
 
 #[cfg(test)]
@@ -271,5 +493,44 @@ mod tests {
         apply_existing(&mut c, false).unwrap();
         let k1: String = c.query_row("SELECT cause FROM classifications WHERE ticket_id='k1'", [], |r| r.get(0)).unwrap();
         assert_eq!(k1, "program");
+    }
+
+    #[test]
+    fn extra_columns_rules_ai_default_and_human() {
+        let f = ExtraField { name: "verify".into(), rules: vec![FieldRule { col: "Solution".into(), op: "contains".into(), value: "incident | inc".into(), output: "รอตรวจสอบ".into() }], ai: false, instruction: String::new(), default: "User".into() };
+        let ai_f = ExtraField { name: "ผลกระทบ".into(), ai: true, instruction: "สาขาใช้งานไม่ได้ไหม".into(), default: "-".into(), ..Default::default() };
+        let cfg = CauseConfig { fields: vec![f.clone(), ai_f], ..Default::default() };
+        let ai: Extra = [("ผลกระทบ".to_string(), "สูง".to_string())].into_iter().collect();
+        let got = cfg.decide_extra(&src(&[("Solution", "เปิด INC0012 ให้ทีมระบบ")]), &ai);
+        assert_eq!(got.get("verify").map(String::as_str), Some("รอตรวจสอบ")); // "|" = any of
+        assert_eq!(got.get("ผลกระทบ").map(String::as_str), Some("สูง"));
+        let got = cfg.decide_extra(&src(&[("Solution", "แนะนำให้ล้างแคช")]), &Extra::new());
+        assert_eq!((got["verify"].as_str(), got["ผลกระทบ"].as_str()), ("User", "-"));
+        assert!(!cfg.key_extra().is_empty()); // an AI column changes the cache key
+        assert!(CauseConfig { fields: vec![f], ..Default::default() }.key_extra().is_empty()); // rule-only does not
+
+        let dir = tempfile::tempdir().unwrap();
+        let (_p, mut c) = crate::export::testdata::project(dir.path(), "A");
+        let dup = CauseConfig { fields: vec![ExtraField { name: "x".into(), ..Default::default() }, ExtraField { name: " X ".into(), ..Default::default() }], ..Default::default() };
+        assert_eq!(save(&c, &dup).unwrap_err().code, "invalid_field");
+        let no_instr = CauseConfig { fields: vec![ExtraField { name: "x".into(), ai: true, ..Default::default() }], ..Default::default() };
+        assert_eq!(save(&c, &no_instr).unwrap_err().code, "invalid_field");
+        let cfg = CauseConfig { fields: vec![ExtraField { name: "ช่อง".into(), rules: vec![FieldRule { col: "ช่องทาง".into(), op: "eq".into(), value: "โทร".into(), output: "โทรเข้า".into() }], default: "อื่น".into(), ..Default::default() }], ..Default::default() };
+        save(&c, &cfg).unwrap();
+        let dry = apply_existing(&mut c, true).unwrap();
+        assert_eq!(dry.extra_changed, 2); // k1, k2 classified; k3 pending
+        apply_existing(&mut c, false).unwrap();
+        let get = |c: &Connection, id: &str| -> Option<String> { c.query_row("SELECT extra_json FROM classifications WHERE ticket_id=?1", [id], |r| r.get(0)).unwrap() };
+        assert_eq!(get(&c, "k1").as_deref(), Some(r#"{"ช่อง":"โทรเข้า"}"#));
+        // a person's value wins and survives re-applying; empty clears it
+        assert_eq!(set_extra(&mut c, &["k1".into()], "ช่อง", "ตรวจแล้ว").unwrap(), 1);
+        apply_existing(&mut c, false).unwrap();
+        assert_eq!(get(&c, "k1").as_deref(), Some(r#"{"ช่อง":"ตรวจแล้ว"}"#));
+        set_extra(&mut c, &["k1".into()], "ช่อง", " ").unwrap();
+        assert_eq!(get(&c, "k1").as_deref(), Some(r#"{"ช่อง":"โทรเข้า"}"#));
+        assert_eq!(set_extra(&mut c, &["k1".into()], "ไม่มี", "x").unwrap_err().code, "invalid_field");
+        assert!(set_extra(&mut c, &["k3".into()], "ช่อง", "x").is_err()); // not classified
+        let rows = crate::results::query(&c, &crate::results::Query { limit: 10, filters: vec![crate::results::ColumnFilter { key: "ext:ช่อง".into(), value: "โทรเข้า".into() }], ..Default::default() }).unwrap();
+        assert!(rows.total >= 1 && rows.rows.iter().all(|r| r.extra.get("ช่อง").map(String::as_str) == Some("โทรเข้า")));
     }
 }

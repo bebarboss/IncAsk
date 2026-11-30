@@ -3,7 +3,7 @@
 
 use rusqlite::{Connection, OptionalExtension};
 
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 const V1: &str = r#"
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
@@ -68,7 +68,15 @@ CREATE TABLE insights(
 CREATE UNIQUE INDEX idx_insights_key ON insights(service, values_json, period_from, period_to);
 "#;
 
-const MIGRATIONS: &[&str] = &[V1, V2, V3, V4];
+/// คอลัมน์เพิ่มเติม (name → value): current values, the AI's answers, and values a person typed
+const V5: &str = r#"
+ALTER TABLE classifications ADD COLUMN extra_json TEXT;
+ALTER TABLE classifications ADD COLUMN ai_extra_json TEXT;
+ALTER TABLE classifications ADD COLUMN human_extra_json TEXT;
+ALTER TABLE cache ADD COLUMN extra_json TEXT;
+"#;
+
+const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5];
 
 pub fn current_version(conn: &Connection) -> rusqlite::Result<i64> {
     let has_meta: bool = conn
@@ -127,7 +135,7 @@ mod tests {
         assert_eq!(migrate(&mut c).unwrap(), SCHEMA_VERSION);
         assert_eq!(current_version(&c).unwrap(), SCHEMA_VERSION);
         let cols: Vec<String> = c.prepare("SELECT name FROM pragma_table_info('classifications')").unwrap().query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
-        assert!(cols.ends_with(&["cause".to_string(), "ai_cause".to_string()]));
+        assert!(cols.ends_with(&["cause".to_string(), "ai_cause".to_string(), "extra_json".to_string(), "ai_extra_json".to_string(), "human_extra_json".to_string()]));
     }
 
     #[test]

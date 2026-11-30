@@ -126,6 +126,8 @@ export interface Backend {
   setCategory(projectId: string, ticketIds: string[], fields: Record<string, string>): Promise<number>;
   /** ต้นเหตุ by hand: user | program | unclear */
   setCause(projectId: string, ticketIds: string[], cause: string): Promise<number>;
+  /** a person's value for one extra column; "" = back to the rule / AI value */
+  setExtra(projectId: string, ticketIds: string[], name: string, value: string): Promise<number>;
   projectMonths(projectId: string): Promise<string[]>;
   pivot(projectId: string, cfg: PivotConfig): Promise<PivotResult>;
   drill(projectId: string, cfg: PivotConfig, cell: DrillCell, limit: number): Promise<{ total: number; rows: TicketRow[] }>;
@@ -251,6 +253,7 @@ function createTauriBackend(): Backend {
     sourceColumns: (projectId) => call("source_columns", { projectId }),
     setCategory: (projectId, ticketIds, fields) => call("set_category", { projectId, ticketIds, fields }),
     setCause: (projectId, ticketIds, cause) => call("set_cause", { projectId, ticketIds, cause }),
+    setExtra: (projectId, ticketIds, name, value) => call("set_extra", { projectId, ticketIds, name, value }),
     projectMonths: (projectId) => call("project_months", { projectId }),
     pivot: (projectId, cfg) => call("pivot_query", { projectId, config: cfg }),
     drill: (projectId, cfg, cell, limit) => call("pivot_drill", { projectId, config: cfg, cell, limit }),

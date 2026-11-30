@@ -27,6 +27,8 @@ export default function SummaryPage({ project }: { project: Project }) {
   const [from, setFrom] = useState("");
   const [to, setTo] = useState("");
   const [srcCols, setSrcCols] = useState<string[]>([]);
+  const [extraCols, setExtraCols] = useState<string[]>([]);
+  useEffect(() => { api.getCauseConfig(project.id).then((c) => setExtraCols(c.fields.map((f) => f.name))).catch(() => {}); }, [project.id]);
   const [views, setViews] = useState<SavedView[]>([]);
   const [activeView, setActiveView] = useState<string | null>(null);
   const [view, setView] = useState<ViewConfig | null>(null);
@@ -40,7 +42,7 @@ export default function SummaryPage({ project }: { project: Project }) {
 
   const catCols = useMemo(() => [...new Set(Object.values(tax ?? {}).flatMap((t) => t.service.columns))], [tax]);
   const colors = useMemo(() => Object.fromEntries(Object.values(tax ?? {}).map((t) => [t.service.name, t.service.color])), [tax]);
-  const fields = useMemo(() => ["service", "month", "week", "day", ...catCols.map((c) => `cat:${c}`), "cause", "source", ...srcCols.map((c) => `src:${c}`)], [catCols, srcCols]);
+  const fields = useMemo(() => ["service", "month", "week", "day", ...catCols.map((c) => `cat:${c}`), "cause", ...extraCols.map((c) => `ext:${c}`), "source", ...srcCols.map((c) => `src:${c}`)], [catCols, srcCols, extraCols]);
 
   // first load: months, views (the first one applied), heatmap preference
   useEffect(() => {
@@ -175,7 +177,7 @@ export default function SummaryPage({ project }: { project: Project }) {
           </div>
           {body}
         </div>
-        {cell && <TicketPanel cell={cell} data={drill} taxonomy={tax} onClose={() => setCell(null)} onSave={save} onSaveCause={saveCause} />}
+        {cell && <TicketPanel cell={cell} data={drill} taxonomy={tax} onClose={() => setCell(null)} onSave={save} onSaveCause={saveCause} extraCols={extraCols} />}
       </div>
     );
   }
@@ -212,7 +214,7 @@ export default function SummaryPage({ project }: { project: Project }) {
         <PivotConfigBar view={view} fields={fields} loadValues={(f) => api.pivotValues(project.id, f, from, to)} onPlace={place} onChange={setV} />
         {body}
       </div>
-      {cell && <TicketPanel cell={cell} data={drill} taxonomy={tax} onClose={() => setCell(null)} onSave={save} onSaveCause={saveCause}
+      {cell && <TicketPanel cell={cell} data={drill} taxonomy={tax} onClose={() => setCell(null)} onSave={save} onSaveCause={saveCause} extraCols={extraCols}
         onSeeAll={() => app.go({ name: "project", tab: "results" })} />}
       {saving && (
         <SaveViewDialog views={views} activeView={activeView} onClose={() => setSaving(false)} onSave={async (id, name) => {

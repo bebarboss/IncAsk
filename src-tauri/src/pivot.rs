@@ -68,6 +68,7 @@ fn field_expr(field: &str) -> AppResult<(String, Option<String>)> {
         "cause" => ("c.cause".into(), None),
         f if f.starts_with("cat:") => ("json_extract(c.fields_json, ?)".into(), Some(json_path(&f[4..]))),
         f if f.starts_with("src:") => ("NULLIF(json_extract(t.source_json, ?), '')".into(), Some(json_path(&f[4..]))),
+        f if f.starts_with("ext:") => ("NULLIF(json_extract(c.extra_json, ?), '')".into(), Some(json_path(&f[4..]))),
         _ => return Err(AppError::new("invalid_field", format!("ไม่รู้จักฟิลด์ {field}"))),
     })
 }

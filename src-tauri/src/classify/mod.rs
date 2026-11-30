@@ -208,6 +208,8 @@ pub struct Item {
     pub cache_key: String,
     /// ต้นเหตุ decided by a rule on the source columns, if one matched
     pub rule_cause: Option<String>,
+    /// the source-file row (for the extra columns' rules)
+    pub source: serde_json::Map<String, serde_json::Value>,
 }
 
 pub struct BatchOutcome {
@@ -254,7 +256,9 @@ pub async fn call_with_retry(llm: &LlmFn, system: &str, user: &str, base: Durati
 
 /// Ask for one batch; missing/invalid rows are asked again once, then reported as errors.
 pub async fn ask_batch(llm: &LlmFn, svc: &ServiceCtx, items: &[Item], base: Duration, on_429: &(dyn Fn() + Send + Sync)) -> AppResult<BatchOutcome> {
-    let system = prompt::system_prompt(&svc.name, &svc.columns, &svc.cats, &svc.few_shot, &svc.cause_cfg.instructions);
+    let extra: Vec<(String, String)> = svc.cause_cfg.ai_fields().iter().map(|f| (f.name.clone(), f.instruction.clone())).collect();
+    let names: Vec<String> = extra.iter().map(|(n, _)| n.clone()).collect();
+    let system = prompt::system_prompt(&svc.name, &svc.columns, &svc.cats, &svc.few_shot, &svc.cause_cfg.instructions, &extra);
     let ids: Vec<String> = (1..=items.len()).map(|i| format!("r{i}")).collect();
     let mut out = BatchOutcome { answers: HashMap::new(), errors: vec![], tokens_in: 0, tokens_out: 0, cost: None };
     let mut ask: Vec<String> = ids.clone();
@@ -266,7 +270,7 @@ pub async fn ask_batch(llm: &LlmFn, svc: &ServiceCtx, items: &[Item], base: Dura
         if let Some(cost) = c.cost {
             *out.cost.get_or_insert(0.0) += cost;
         }
-        let (answers, missing) = parse::parse_reply(&c.content, &ask, &svc.codes);
+        let (answers, missing) = parse::parse_reply_with(&c.content, &ask, &svc.codes, &names);
         for a in answers {
             let idx = a.id[1..].parse::<usize>().unwrap_or(1) - 1;
             out.answers.insert(idx, a);
@@ -284,16 +288,26 @@ pub async fn ask_batch(llm: &LlmFn, svc: &ServiceCtx, items: &[Item], base: Dura
 
 // ---------------------------------------------------------------- writing
 
+/// The extra columns' values of one ticket and the AI's raw answers, ready to store.
+pub struct ExtraOut {
+    pub ai: crate::cause_rules::Extra,
+    pub decided: crate::cause_rules::Extra,
+}
+
 #[allow(clippy::too_many_arguments)]
-fn write_answer(conn: &Connection, ticket_id: &str, fields: Option<&str>, conf: f64, reason: &str, cause: Option<&str>, source: &str, model: &str, version: i64) -> AppResult<()> {
+fn write_answer(conn: &Connection, ticket_id: &str, fields: Option<&str>, conf: f64, reason: &str, cause: Option<&str>, extra: &ExtraOut, source: &str, model: &str, version: i64) -> AppResult<()> {
+    use crate::cause_rules::{extra_json, merge_human, parse_extra};
+    // values a person typed earlier (kept through a re-classification)
+    let human: Option<String> = conn.query_row("SELECT human_extra_json FROM classifications WHERE ticket_id = ?1", [ticket_id], |r| r.get(0)).optional()?.flatten();
+    let current = merge_human(&extra.decided, &parse_extra(human.as_deref()));
     conn.execute(
-        "INSERT INTO classifications(ticket_id, fields_json, ai_fields_json, confidence, reason, source, model, taxonomy_version, updated_at, edited_by, cause, ai_cause)
-         VALUES(?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7, datetime('now'), NULL, ?8, ?8)
+        "INSERT INTO classifications(ticket_id, fields_json, ai_fields_json, confidence, reason, source, model, taxonomy_version, updated_at, edited_by, cause, ai_cause, extra_json, ai_extra_json)
+         VALUES(?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7, datetime('now'), NULL, ?8, ?8, ?9, ?10)
          ON CONFLICT(ticket_id) DO UPDATE SET fields_json = excluded.fields_json, ai_fields_json = excluded.ai_fields_json,
            confidence = excluded.confidence, reason = excluded.reason, source = excluded.source, model = excluded.model,
            taxonomy_version = excluded.taxonomy_version, updated_at = excluded.updated_at, edited_by = NULL,
-           cause = excluded.cause, ai_cause = excluded.ai_cause",
-        params![ticket_id, fields, conf, reason, source, model, version, cause],
+           cause = excluded.cause, ai_cause = excluded.ai_cause, extra_json = excluded.extra_json, ai_extra_json = excluded.ai_extra_json",
+        params![ticket_id, fields, conf, reason, source, model, version, cause, extra_json(&current), extra_json(&extra.ai)],
     )?;
     Ok(())
 }
@@ -434,7 +448,9 @@ pub async fn run(job: Job) {
                 let conf = hit.confidence.unwrap_or(0.0);
                 let hit_vals = hit.fields_json.as_deref().and_then(|j| serde_json::from_str::<Values>(j).ok());
                 let cause = svc.cause_cfg.decide(rule_cause.clone(), svc.category_cause(hit_vals.as_ref()), hit.cause.clone());
-                write_answer(&c, &ticket_id, hit.fields_json.as_deref(), conf, hit.reason.as_deref().unwrap_or(""), cause.as_deref(), "cache", &cfg.model, svc.version)?;
+                let ai = crate::cause_rules::parse_extra(hit.extra_json.as_deref());
+                let extra = ExtraOut { decided: svc.cause_cfg.decide_extra(&source, &ai), ai };
+                write_answer(&c, &ticket_id, hit.fields_json.as_deref(), conf, hit.reason.as_deref().unwrap_or(""), cause.as_deref(), &extra, "cache", &cfg.model, svc.version)?;
                 let label = hit.fields_json.as_deref().and_then(|j| serde_json::from_str::<Values>(j).ok()).map(|v| svc.columns.iter().map(|c| v.get(c).cloned().unwrap_or_default()).collect::<Vec<_>>().join(" › ")).unwrap_or_else(|| "—".into());
                 let mut p = shared.progress.lock();
                 p.done += 1;
@@ -446,7 +462,7 @@ pub async fn run(job: Job) {
                 push_recent(&mut p, RecentItem { ticket_no, service: service.clone(), text: short(&problem), category: label, low, cached: true });
                 continue;
             }
-            by_service.entry(service).or_default().push(Item { ticket_id, ticket_no, text, cache_key: key, rule_cause });
+            by_service.entry(service).or_default().push(Item { ticket_id, ticket_no, text, cache_key: key, rule_cause, source });
         }
         let mut q = VecDeque::new();
         let mut names: Vec<String> = by_service.keys().cloned().collect();
@@ -537,8 +553,10 @@ pub async fn run(job: Job) {
                                 let cat = a.code.as_deref().and_then(|code| svc.cat(code));
                                 let fields = cat.map(|c| serde_json::to_string(&c.values).unwrap_or_default());
                                 let cause = svc.cause_cfg.decide(item.rule_cause.clone(), cat.and_then(|c| c.cause.clone()), a.cause.clone());
-                                let ok = write_answer(&c, &item.ticket_id, fields.as_deref(), a.confidence, &a.reason, cause.as_deref(), "ai", &cfg.model, svc.version)
-                                    .and_then(|_| cache::put(&c, &item.cache_key, fields.as_deref(), a.confidence, &a.reason, a.cause.as_deref()));
+                                let extra = ExtraOut { decided: svc.cause_cfg.decide_extra(&item.source, &a.extra), ai: a.extra.clone() };
+                                let ai_extra = crate::cause_rules::extra_json(&a.extra);
+                                let ok = write_answer(&c, &item.ticket_id, fields.as_deref(), a.confidence, &a.reason, cause.as_deref(), &extra, "ai", &cfg.model, svc.version)
+                                    .and_then(|_| cache::put(&c, &item.cache_key, fields.as_deref(), a.confidence, &a.reason, a.cause.as_deref(), ai_extra.as_deref()));
                                 if ok.is_err() {
                                     p.error += 1;
                                     p.done += 1;
@@ -609,6 +627,8 @@ pub struct TrialItem {
     pub reason: Option<String>,
     /// ต้นเหตุ: user | program | unclear
     pub cause: Option<String>,
+    /// the AI's answers for the extra columns it fills
+    pub extra: crate::cause_rules::Extra,
     pub low: bool,
     pub error: Option<String>,
 }
@@ -665,7 +685,7 @@ pub async fn trial(llm: &LlmFn, services: &HashMap<String, ServiceCtx>, sample: 
     for (service, items) in groups {
         let svc = &services[&service];
         for chunk in items.chunks(cfg.batch_size.max(1)) {
-            let batch: Vec<Item> = chunk.iter().map(|(no, text, rule)| Item { ticket_id: String::new(), ticket_no: no.clone(), text: text.clone(), cache_key: String::new(), rule_cause: rule.clone() }).collect();
+            let batch: Vec<Item> = chunk.iter().map(|(no, text, rule)| Item { ticket_id: String::new(), ticket_no: no.clone(), text: text.clone(), cache_key: String::new(), rule_cause: rule.clone(), source: Default::default() }).collect();
             match ask_batch(llm, svc, &batch, cfg.backoff_base, &noop).await {
                 Ok(out) => {
                     res.tokens_in += out.tokens_in;
@@ -683,6 +703,7 @@ pub async fn trial(llm: &LlmFn, services: &HashMap<String, ServiceCtx>, sample: 
                             confidence: a.map(|a| a.confidence),
                             reason: a.map(|a| a.reason.clone()),
                             cause: svc.cause_cfg.decide(item.rule_cause.clone(), a.and_then(|a| a.code.as_deref()).and_then(|c| svc.cat(c)).and_then(|c| c.cause.clone()), a.and_then(|a| a.cause.clone())),
+                            extra: a.map(|a| a.extra.clone()).unwrap_or_default(),
                             low: a.is_none_or_low(cfg.low_threshold),
                             error: a.is_none().then(|| "AI ตอบไม่ถูกรูปแบบ".to_string()),
                         });
@@ -690,7 +711,7 @@ pub async fn trial(llm: &LlmFn, services: &HashMap<String, ServiceCtx>, sample: 
                 }
                 Err(e) => {
                     for item in &batch {
-                        res.items.push(TrialItem { ticket_no: item.ticket_no.clone(), service: service.clone(), text: short(&item.text), category: None, confidence: None, reason: None, cause: None, low: true, error: Some(e.message.clone()) });
+                        res.items.push(TrialItem { ticket_no: item.ticket_no.clone(), service: service.clone(), text: short(&item.text), category: None, confidence: None, reason: None, cause: None, extra: Default::default(), low: true, error: Some(e.message.clone()) });
                     }
                 }
             }

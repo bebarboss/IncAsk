@@ -34,7 +34,7 @@ const BASE_LABEL: Record<string, string> = { ticketNo: "เลขทิกเก
 const BASE_SIZE: Record<string, number> = { select: 40, ticketNo: 132, date: 104, service: 110, problem: 340, confidence: 108, source: 108, cause: 140 };
 
 function colLabel(key: string): string {
-  if (key.startsWith("cat:") || key.startsWith("src:")) return key.slice(4);
+  if (key.startsWith("cat:") || key.startsWith("src:") || key.startsWith("ext:")) return key.slice(4);
   return BASE_LABEL[key] ?? key;
 }
 
@@ -43,6 +43,8 @@ export default function ResultsPageView({ project }: { project: Project }) {
   const tax = useTaxonomy(project.id);
   const [months, setMonths] = useState<string[] | null>(null);
   const [srcAvailable, setSrcAvailable] = useState<string[]>([]);
+  /** คอลัมน์เพิ่มเติม from ตั้งค่าโปรเจกต์ */
+  const [extraCols, setExtraCols] = useState<string[]>([]);
   const [search, setSearch] = useState("");
   const [service, setService] = useState("");
   const [month, setMonth] = useState("");
@@ -66,6 +68,7 @@ export default function ResultsPageView({ project }: { project: Project }) {
   useEffect(() => {
     api.projectMonths(project.id).then(setMonths).catch(() => setMonths([]));
     api.sourceColumns(project.id).then(setSrcAvailable).catch(() => {});
+    api.getCauseConfig(project.id).then((c) => setExtraCols(c.fields.map((f) => f.name))).catch(() => {});
     api.getPref(project.id, PREF).then((v) => setPrefs({ ...DEFAULT_PREFS, ...(v ? JSON.parse(v) : {}) })).catch(() => setPrefs(DEFAULT_PREFS));
   }, [project.id]);
   useEffect(() => {
@@ -91,7 +94,7 @@ export default function ResultsPageView({ project }: { project: Project }) {
     Object.values(tax ?? {}).forEach((t) => t.rows.forEach((r) => { const v = r.values[t.service.columns[0]]; if (v) vals.add(v); }));
     return [...vals].sort((a, b) => a.localeCompare(b, "th"));
   }, [tax]);
-  const keys = useMemo(() => ["select", "ticketNo", "date", "service", "problem", ...catCols.map((c) => `cat:${c}`), "cause", "confidence", "source", ...(prefs?.srcCols ?? []).map((c) => `src:${c}`)], [catCols, prefs?.srcCols]);
+  const keys = useMemo(() => ["select", "ticketNo", "date", "service", "problem", ...catCols.map((c) => `cat:${c}`), "cause", ...extraCols.map((c) => `ext:${c}`), "confidence", "source", ...(prefs?.srcCols ?? []).map((c) => `src:${c}`)], [catCols, prefs?.srcCols, extraCols]);
   const columns = useMemo<ColumnDef<TicketRow>[]>(() => keys.map((k) => ({ id: k, header: colLabel(k), size: BASE_SIZE[k] ?? (k.startsWith("cat:") ? 170 : 150), minSize: k === "select" ? 40 : 70, enableResizing: k !== "select" })), [keys]);
 
   const table = useReactTable<TicketRow>({
@@ -187,6 +190,16 @@ export default function ResultsPageView({ project }: { project: Project }) {
     }
   };
 
+  const saveExtra = async (t: TicketRow, name: string, value: string) => {
+    await api.setExtra(project.id, [t.id], name, value);
+    // re-read the row: an empty value brings back the rule / AI value
+    const fresh = await api.queryResults(project.id, { search: t.ticketNo, offset: 0, limit: 5 });
+    const f = fresh.rows.find((r) => r.id === t.id);
+    if (f) for (const rows of pages.current.values()) rows.forEach((r) => { if (r.id === t.id) { r.extra = f.extra; r.extraEdited = f.extraEdited; } });
+    bump((x) => x + 1);
+    app.toast(value.trim() ? `✓ บันทึก ${name} แล้ว` : `✓ คืนค่า ${name} ตามกฎ/AI`);
+  };
+
   const openTicket = openId ? [...pages.current.values()].flat().find((r) => r.id === openId) ?? null : null;
   const saveFields = async (t: TicketRow, f: Record<string, string>) => {
     await api.setCategory(project.id, [t.id], f);
@@ -242,6 +255,11 @@ export default function ResultsPageView({ project }: { project: Project }) {
       case "source": return <span className={`chip ${r.source === "human" ? "" : r.source === "error" || r.source === "unknown_service" ? "err" : "neutral"}`}>{th.source[r.source]}</span>;
     }
     if (key.startsWith("src:")) return <span title={r.sourceRow[key.slice(4)]}>{r.sourceRow[key.slice(4)]}</span>;
+    if (key.startsWith("ext:")) {
+      const name = key.slice(4), v = r.extra?.[name];
+      const edited = r.extraEdited?.includes(name);
+      return v ? <span title={edited ? `${v} · แก้โดยคน` : v} style={edited ? { fontWeight: 600 } : undefined}>{v}</span> : <span className="muted">—</span>;
+    }
     const col = key.slice(4);
     if (!svc || !svc.service.columns.includes(col)) return <span className="muted">—</span>;
     return (
@@ -407,7 +425,8 @@ export default function ResultsPageView({ project }: { project: Project }) {
       <TicketSidebar ticket={openTicket} columns={tax?.[openTicket.service]?.service.columns ?? Object.keys(openTicket.fields)}
         rows={tax?.[openTicket.service]?.rows} onClose={() => setOpenId(null)}
         onSave={tax?.[openTicket.service] ? saveFields : undefined}
-        onSaveCause={async (t, c) => { await saveCause([t.id], c); }} />
+        onSaveCause={async (t, c) => { await saveCause([t.id], c); }}
+        extraCols={extraCols} onSaveExtra={saveExtra} />
     )}
     </div>
   );

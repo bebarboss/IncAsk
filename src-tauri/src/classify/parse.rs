@@ -13,6 +13,8 @@ pub struct Answer {
     pub reason: String,
     /// user | program | unclear — None when the model left it out (the category still counts)
     pub cause: Option<String>,
+    /// answers for the extra columns the AI was asked to fill (only those names)
+    pub extra: crate::cause_rules::Extra,
 }
 
 /// The model's ต้นเหตุ → user | program | unclear (English or Thai, any case).
@@ -41,6 +43,12 @@ pub fn extract_json(text: &str) -> Option<Value> {
 
 /// (valid answers, ids that still need an answer)
 pub fn parse_reply(text: &str, expected: &[String], codes: &HashSet<String>) -> (Vec<Answer>, Vec<String>) {
+    parse_reply_with(text, expected, codes, &[])
+}
+
+/// `fields` = names of the extra columns the AI was asked to fill ("extra": {name: value}).
+/// A missing or odd extra value never makes the answer invalid.
+pub fn parse_reply_with(text: &str, expected: &[String], codes: &HashSet<String>, fields: &[String]) -> (Vec<Answer>, Vec<String>) {
     let mut ok: HashMap<String, Answer> = HashMap::new();
     if let Some(v) = extract_json(text) {
         let list = v.get("results").and_then(|r| r.as_array()).cloned().or_else(|| v.as_array().cloned()).unwrap_or_default();
@@ -69,7 +77,17 @@ pub fn parse_reply(text: &str, expected: &[String], codes: &HashSet<String>) -> 
             let Some(conf) = conf.filter(|c| (0.0..=1.0).contains(c)) else { continue };
             let reason: String = item.get("reason").and_then(|r| r.as_str()).unwrap_or("").trim().chars().take(300).collect();
             let cause = cause_of(item.get("cause"));
-            ok.insert(id.to_string(), Answer { id: id.to_string(), code, confidence: conf, reason, cause });
+            let mut extra = crate::cause_rules::Extra::new();
+            if let Some(obj) = item.get("extra").and_then(|e| e.as_object()) {
+                for name in fields {
+                    // exact name first, then ignoring case/spaces
+                    let v = obj.get(name).or_else(|| obj.iter().find(|(k, _)| k.trim().eq_ignore_ascii_case(name.trim())).map(|(_, v)| v));
+                    if let Some(v) = v.and_then(crate::cause_rules::clean_value) {
+                        extra.insert(name.clone(), v);
+                    }
+                }
+            }
+            ok.insert(id.to_string(), Answer { id: id.to_string(), code, confidence: conf, reason, cause, extra });
         }
     }
     let missing = expected.iter().filter(|e| !ok.contains_key(*e)).cloned().collect();
@@ -94,10 +112,20 @@ mod tests {
         let t = r#"{"results":[{"id":"r1","code":"C01","cause":"Program","confidence":0.92,"reason":"หลุดเป็นช่วง"},{"id":"r2","code":"c02","confidence":"0.4","reason":""}]}"#;
         let (a, miss) = parse_reply(t, &ids(2), &codes());
         assert!(miss.is_empty());
-        assert_eq!(a[0], Answer { id: "r1".into(), code: Some("C01".into()), confidence: 0.92, reason: "หลุดเป็นช่วง".into(), cause: Some("program".into()) });
+        assert_eq!(a[0], Answer { id: "r1".into(), code: Some("C01".into()), confidence: 0.92, reason: "หลุดเป็นช่วง".into(), cause: Some("program".into()), extra: Default::default() });
         assert_eq!(a[1].cause, None); // no cause → still a valid answer
         assert_eq!(a[1].code.as_deref(), Some("C02"));
         assert_eq!(a[1].confidence, 0.4);
+    }
+
+    #[test]
+    fn reads_extra_columns_it_was_asked_for() {
+        let t = r#"{"results":[{"id":"r1","code":"C01","confidence":0.9,"extra":{"Verify":" รอ\nตรวจสอบ ","other":"x"}},{"id":"r2","code":"C01","confidence":0.9,"extra":"bad"}]}"#;
+        let (a, miss) = parse_reply_with(t, &ids(2), &codes(), &["verify".into()]);
+        assert!(miss.is_empty());
+        assert_eq!(a[0].extra.get("verify").map(String::as_str), Some("รอ ตรวจสอบ"));
+        assert_eq!(a[0].extra.len(), 1);
+        assert!(a[1].extra.is_empty());
     }
 
     #[test]

@@ -22,21 +22,24 @@ pub struct Hit {
     pub confidence: Option<f64>,
     pub reason: Option<String>,
     pub cause: Option<String>,
+    /// the AI's answers for the extra columns (JSON name → value)
+    pub extra_json: Option<String>,
 }
 
 pub fn get(conn: &Connection, key: &str) -> AppResult<Option<Hit>> {
     Ok(conn
-        .query_row("SELECT fields_json, confidence, reason, cause FROM cache WHERE key = ?1", [key], |r| {
-            Ok(Hit { fields_json: r.get(0)?, confidence: r.get(1)?, reason: r.get(2)?, cause: r.get(3)? })
+        .query_row("SELECT fields_json, confidence, reason, cause, extra_json FROM cache WHERE key = ?1", [key], |r| {
+            Ok(Hit { fields_json: r.get(0)?, confidence: r.get(1)?, reason: r.get(2)?, cause: r.get(3)?, extra_json: r.get(4)? })
         })
         .optional()?)
 }
 
-pub fn put(conn: &Connection, key: &str, fields_json: Option<&str>, confidence: f64, reason: &str, cause: Option<&str>) -> AppResult<()> {
+pub fn put(conn: &Connection, key: &str, fields_json: Option<&str>, confidence: f64, reason: &str, cause: Option<&str>, extra_json: Option<&str>) -> AppResult<()> {
     conn.execute(
-        "INSERT INTO cache(key, fields_json, confidence, reason, created_at, cause) VALUES(?1, ?2, ?3, ?4, datetime('now'), ?5)
-         ON CONFLICT(key) DO UPDATE SET fields_json = excluded.fields_json, confidence = excluded.confidence, reason = excluded.reason, cause = excluded.cause",
-        params![key, fields_json, confidence, reason, cause],
+        "INSERT INTO cache(key, fields_json, confidence, reason, created_at, cause, extra_json) VALUES(?1, ?2, ?3, ?4, datetime('now'), ?5, ?6)
+         ON CONFLICT(key) DO UPDATE SET fields_json = excluded.fields_json, confidence = excluded.confidence, reason = excluded.reason, cause = excluded.cause,
+           extra_json = excluded.extra_json",
+        params![key, fields_json, confidence, reason, cause, extra_json],
     )?;
     Ok(())
 }
@@ -60,11 +63,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let c = crate::db::open(&dir.path().join("p.sqlite")).unwrap();
         assert!(get(&c, "k").unwrap().is_none());
-        put(&c, "k", Some("{\"หัวข้อหลัก\":\"x\"}"), 0.9, "r", None).unwrap();
-        put(&c, "k", Some("{\"หัวข้อหลัก\":\"y\"}"), 0.8, "r2", Some("user")).unwrap();
+        put(&c, "k", Some("{\"หัวข้อหลัก\":\"x\"}"), 0.9, "r", None, None).unwrap();
+        put(&c, "k", Some("{\"หัวข้อหลัก\":\"y\"}"), 0.8, "r2", Some("user"), Some("{\"verify\":\"รอ\"}")).unwrap();
         let h = get(&c, "k").unwrap().unwrap();
         assert_eq!(h.fields_json.as_deref(), Some("{\"หัวข้อหลัก\":\"y\"}"));
         assert_eq!(h.confidence, Some(0.8));
         assert_eq!(h.cause.as_deref(), Some("user"));
+        assert_eq!(h.extra_json.as_deref(), Some("{\"verify\":\"รอ\"}"));
     }
 }

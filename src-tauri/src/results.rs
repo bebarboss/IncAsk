@@ -52,6 +52,10 @@ pub struct Row {
     pub cause: Option<String>,
     pub ai_cause: Option<String>,
     pub source_row: serde_json::Map<String, serde_json::Value>,
+    /// คอลัมน์เพิ่มเติม: name → value
+    pub extra: crate::cause_rules::Extra,
+    /// the names of extra values a person typed
+    pub extra_edited: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -79,6 +83,7 @@ fn expr(key: &str) -> Option<(String, Option<String>)> {
         "cause" => ("c.cause".into(), None),
         k if k.starts_with("cat:") => ("json_extract(c.fields_json, ?)".into(), Some(json_path(&k[4..]))),
         k if k.starts_with("src:") => ("json_extract(t.source_json, ?)".into(), Some(json_path(&k[4..]))),
+        k if k.starts_with("ext:") => ("json_extract(c.extra_json, ?)".into(), Some(json_path(&k[4..]))),
         _ => return None,
     })
 }
@@ -86,7 +91,7 @@ fn expr(key: &str) -> Option<(String, Option<String>)> {
 const FROM: &str = "FROM tickets t LEFT JOIN classifications c ON c.ticket_id = t.id";
 
 /// Columns read by `map_row` (also used by the pivot drill-down).
-pub const SELECT_COLS: &str = "t.id, t.ticket_no, t.date, t.month, t.service, t.problem_text, t.source_json, c.fields_json, c.ai_fields_json, c.confidence, c.reason, COALESCE(c.source,'pending'), c.edited_by, c.cause, c.ai_cause";
+pub const SELECT_COLS: &str = "t.id, t.ticket_no, t.date, t.month, t.service, t.problem_text, t.source_json, c.fields_json, c.ai_fields_json, c.confidence, c.reason, COALESCE(c.source,'pending'), c.edited_by, c.cause, c.ai_cause, c.extra_json, c.human_extra_json";
 
 pub fn map_row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
     let parse = |s: Option<String>| s.and_then(|j| serde_json::from_str::<Values>(&j).ok());
@@ -107,6 +112,8 @@ pub fn map_row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
         edited_by: r.get(12)?,
         cause: r.get(13)?,
         ai_cause: r.get(14)?,
+        extra: crate::cause_rules::parse_extra(r.get::<_, Option<String>>(15)?.as_deref()),
+        extra_edited: crate::cause_rules::parse_extra(r.get::<_, Option<String>>(16)?.as_deref()).into_keys().collect(),
     })
 }
 

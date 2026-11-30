@@ -6,7 +6,7 @@ import { NOT_ASSESSED } from "./cause";
 export const EMPTY = "(ว่าง)";
 export const UNCLASSIFIED = "(ยังไม่มีหมวด)";
 
-export type PivotTicket = Pick<TicketRow, "service" | "month" | "date" | "source" | "cause" | "fields" | "sourceRow">;
+export type PivotTicket = Pick<TicketRow, "service" | "month" | "date" | "source" | "cause" | "fields" | "sourceRow" | "extra">;
 
 const emptyLabel = (field: string) => (field.startsWith("cat:") ? UNCLASSIFIED : field === "cause" ? NOT_ASSESSED : EMPTY);
 
@@ -28,6 +28,7 @@ export function fieldValue(t: PivotTicket, field: string): string {
   else if (field === "cause") v = t.cause;
   else if (field.startsWith("cat:")) v = t.fields?.[field.slice(4)];
   else if (field.startsWith("src:")) v = t.sourceRow?.[field.slice(4)];
+  else if (field.startsWith("ext:")) v = t.extra?.[field.slice(4)];
   return v ? String(v) : emptyLabel(field);
 }
 

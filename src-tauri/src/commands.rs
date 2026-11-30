@@ -640,6 +640,12 @@ pub fn set_cause(state: S<'_>, project_id: String, ticket_ids: Vec<String>, caus
     crate::results::set_cause(&mut open_project(&state, &project_id)?, &ticket_ids, &cause, &user)
 }
 
+/// A person sets one extra column of some tickets (empty = back to the rule / AI value).
+#[tauri::command]
+pub fn set_extra(state: S<'_>, project_id: String, ticket_ids: Vec<String>, name: String, value: String) -> AppResult<usize> {
+    crate::cause_rules::set_extra(&mut open_project(&state, &project_id)?, &ticket_ids, &name, &value)
+}
+
 /// Edit the category of one or more tickets (same service). Saved as `human` by the user's name.
 #[tauri::command]
 pub fn set_category(state: S<'_>, project_id: String, ticket_ids: Vec<String>, fields: crate::taxonomy::Values) -> AppResult<usize> {

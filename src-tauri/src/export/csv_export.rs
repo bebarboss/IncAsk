@@ -15,6 +15,7 @@ pub fn export(conn: &Connection, scope: &Scope, src_cols: &[String], path: &Path
     let svcs = services(conn)?;
     let cats = category_columns(&svcs);
     let rows = tickets(conn, scope)?;
+    let extra: Vec<String> = crate::cause_rules::load(conn).fields.into_iter().map(|f| f.name).collect();
     let mut buf: Vec<u8> = vec![0xEF, 0xBB, 0xBF];
     {
         let mut w = csv::WriterBuilder::new().from_writer(&mut buf);
@@ -22,7 +23,9 @@ pub fn export(conn: &Connection, scope: &Scope, src_cols: &[String], path: &Path
         let mut head: Vec<String> = ["เลขทิกเก็ต", "วันที่", "เดือน", "เซอร์วิส", "ข้อความปัญหา"].iter().map(|s| s.to_string()).collect();
         head.extend(src_cols.iter().cloned());
         head.extend(cats.iter().cloned());
-        head.extend(["ต้นเหตุ", "ความมั่นใจ", "ที่มา", "เดิม AI จัดเป็น", "แก้โดย"].iter().map(|s| s.to_string()));
+        head.push("ต้นเหตุ".into());
+        head.extend(extra.iter().cloned());
+        head.extend(["ความมั่นใจ", "ที่มา", "เดิม AI จัดเป็น", "แก้โดย"].iter().map(|s| s.to_string()));
         w.write_record(&head).map_err(err)?;
         for r in &rows {
             let mut rec: Vec<String> = vec![r.ticket_no.clone(), r.date.clone(), r.month.clone(), r.service.clone(), r.problem_text.clone()];
@@ -33,6 +36,9 @@ pub fn export(conn: &Connection, scope: &Scope, src_cols: &[String], path: &Path
                 rec.push(r.fields.get(c).cloned().unwrap_or_default());
             }
             rec.push(r.cause.as_deref().and_then(|c| CAUSE_LABEL.iter().find(|(k, _)| *k == c)).map(|(_, v)| v.to_string()).unwrap_or_default());
+            for name in &extra {
+                rec.push(r.extra.get(name).cloned().unwrap_or_default());
+            }
             rec.push(r.confidence.map(|c| format!("{:.2}", c)).unwrap_or_default());
             rec.push(SOURCE_LABEL.iter().find(|(k, _)| *k == r.source).map(|(_, v)| v.to_string()).unwrap_or_else(|| r.source.clone()));
             let svc_cols = svcs.iter().find(|s| s.name == r.service).map(|s| s.columns.clone()).unwrap_or_default();

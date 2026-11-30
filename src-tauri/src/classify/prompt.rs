@@ -29,7 +29,8 @@ fn one_line(s: &str) -> String {
 
 /// `team` = what the team typed in "คำสั่งเพิ่มเติมถึง AI" (empty = nothing added). It comes after
 /// the built-in rules and wins where they disagree; the output format stays fixed.
-pub fn system_prompt(service: &str, columns: &[String], cats: &[Cat], few_shot: &[(String, String)], team: &str) -> String {
+/// `extra` = (name, instruction) of the extra columns the AI fills, as `"extra":{name: value}`.
+pub fn system_prompt(service: &str, columns: &[String], cats: &[Cat], few_shot: &[(String, String)], team: &str, extra: &[(String, String)]) -> String {
     let cause = "cause คือต้นเหตุของปัญหา ตอบหนึ่งค่า: \"user\" = เกิดจากผู้ใช้ (ใช้งานผิดวิธี ตั้งค่าผิด ไม่เข้าใจวิธีใช้ ลืมรหัส กรอกข้อมูลผิด), \
          \"program\" = เกิดจากโปรแกรมหรือระบบ (บั๊ก error ระบบล่มหรือช้า ข้อมูลในระบบผิด ทำงานไม่ตรงที่ควร), \
          \"unclear\" = ข้อความไม่พอจะบอกได้ ห้ามเดา · ถ้าท้ายข้อความทิกเก็ตมี \"ข้อมูลประกอบต้นเหตุ\" ให้ใช้ช่วยตัดสิน";
@@ -39,13 +40,24 @@ pub fn system_prompt(service: &str, columns: &[String], cats: &[Cat], few_shot: 
             "\nคำสั่งเพิ่มเติมจากทีม (ถ้าขัดกับข้อด้านบน ให้ทำตามคำสั่งนี้ · แต่ต้องตอบตามรูปแบบ JSON และใช้เฉพาะ code ในรายการเสมอ):\n{t}\n"
         ),
     };
+    let (extra_rule, extra_example) = if extra.is_empty() {
+        (String::new(), String::new())
+    } else {
+        let lines: Vec<String> = extra.iter().map(|(n, i)| format!("- \"{}\": {}", n.replace('"', "'"), one_line(i))).collect();
+        let ex: Vec<String> = extra.iter().map(|(n, _)| format!("{}:\"...\"", serde_json::to_string(n).unwrap_or_default())).collect();
+        (
+            format!("extra คือคอลัมน์เพิ่มเติมที่ทีมขอ ตอบเป็นข้อความสั้นหนึ่งค่าต่อคอลัมน์ ใช้ชื่อคอลัมน์ตามนี้ทุกตัวอักษร:\n{}\n", lines.join("\n")),
+            format!(",\"extra\":{{{}}}", ex.join(",")),
+        )
+    };
     let mut s = format!(
         "คุณคือผู้จัดหมวดหมู่ทิกเก็ตปัญหาของลูกค้าสำหรับเซอร์วิส \"{service}\"\n\
          เลือกหมวดให้แต่ละทิกเก็ตจาก \"รายการหมวดหมู่\" ด้านล่างเท่านั้น ห้ามสร้างหมวดใหม่ ห้ามแก้ตัวสะกด\n\
          ถ้าไม่มีหมวดไหนตรง ให้ใช้แถวที่เป็น \"อื่นๆ\" ถ้ามี ถ้าไม่มีให้ตอบ null และ confidence ต่ำ\n\
          {cause}\n\
          confidence คือความมั่นใจ 0–1 ของหมวด · reason สั้นไม่เกิน 1 ประโยค ภาษาไทย\n\
-         ตอบเป็น JSON ตาม schema เท่านั้น ไม่มีข้อความอื่น: {{\"results\":[{{\"id\":\"r1\",\"code\":\"C01\",\"cause\":\"program\",\"confidence\":0.92,\"reason\":\"...\"}}]}}\n\
+         {extra_rule}\
+         ตอบเป็น JSON ตาม schema เท่านั้น ไม่มีข้อความอื่น: {{\"results\":[{{\"id\":\"r1\",\"code\":\"C01\",\"cause\":\"program\",\"confidence\":0.92,\"reason\":\"...\"{extra_example}}}]}}\n\
          {team}\n\
          รายการหมวดหมู่ (code | {} | คำอธิบาย | ตัวอย่าง):\n",
         columns.join(" | ")
@@ -98,13 +110,16 @@ mod tests {
     fn system_prompt_lists_codes_columns_and_examples() {
         let cols = vec!["หัวข้อหลัก".to_string(), "หัวข้อย่อย".to_string()];
         let cats = vec![cat("C01", "การเชื่อมต่อ", "เน็ตหลุดเป็นช่วง", "ใช้งานได้แต่หลุด | เป็นระยะ"), cat("C02", "อื่นๆ", "อื่นๆ", "")];
-        let s = system_prompt("Internet", &cols, &cats, &[("หัวข้อ: เน็ตช้า".into(), "C01".into())], "");
+        let s = system_prompt("Internet", &cols, &cats, &[("หัวข้อ: เน็ตช้า".into(), "C01".into())], "", &[]);
         assert!(s.contains("สำหรับเซอร์วิส \"Internet\""));
         assert!(s.contains("code | หัวข้อหลัก | หัวข้อย่อย | คำอธิบาย | ตัวอย่าง"));
         assert!(s.contains("C01 | การเชื่อมต่อ | เน็ตหลุดเป็นช่วง | ใช้งานได้แต่หลุด / เป็นระยะ | เน็ตหลุดทุกคืน"));
         assert!(s.contains("หัวข้อ: เน็ตช้า → C01"));
         assert!(s.contains("\"cause\":\"program\"") && s.contains("\"unclear\" = "));
-        let custom = system_prompt("Internet", &cols, &cats, &[], "เปิด Incident = program");
+        let custom = system_prompt("Internet", &cols, &cats, &[], "เปิด Incident = program", &[("verify".into(), "ถ้า Solution อ้าง incident ใส่ รอตรวจสอบ\nไม่งั้น User".into())]);
+        assert!(custom.contains("- \"verify\": ถ้า Solution อ้าง incident ใส่ รอตรวจสอบ ไม่งั้น User"));
+        assert!(custom.contains(r#""reason":"...","extra":{"verify":"..."}}]}"#));
+        assert!(!s.contains("extra"));
         assert!(custom.contains("คำสั่งเพิ่มเติมจากทีม") && custom.contains("\nเปิด Incident = program\n") && custom.contains("ลืมรหัส"));
         assert!(!s.contains("คำสั่งเพิ่มเติมจากทีม"));
         assert_eq!(cats[0].label(&cols), "การเชื่อมต่อ › เน็ตหลุดเป็นช่วง");

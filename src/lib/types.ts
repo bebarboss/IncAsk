@@ -218,6 +218,8 @@ export interface TrialItem {
   confidence: number | null;
   reason: string | null;
   cause?: string | null;
+  /** the AI's answers for the extra columns */
+  extra?: Record<string, string>;
   low: boolean;
   error: string | null;
 }
@@ -252,6 +254,10 @@ export interface TicketRow {
   aiCause?: string | null;
   /** every column of the source file */
   sourceRow: Record<string, string>;
+  /** คอลัมน์เพิ่มเติม: name → value */
+  extra?: Record<string, string>;
+  /** names of extra values a person typed */
+  extraEdited?: string[];
 }
 
 export interface ResultsQuery {
@@ -481,10 +487,31 @@ export interface CauseConfig {
   contextCols: string[];
   rules: CauseRule[];
   categoryFirst: boolean;
+  /** คอลัมน์เพิ่มเติม */
+  fields: ExtraField[];
+}
+
+export interface FieldRule {
+  col: string;
+  op: CauseRule["op"];
+  value: string;
+  output: string;
+}
+
+export interface ExtraField {
+  name: string;
+  /** checked first, top to bottom */
+  rules: FieldRule[];
+  /** no rule matched: the AI answers following `instruction` (else `default`) */
+  ai: boolean;
+  instruction: string;
+  default: string;
 }
 
 export interface CauseApplyResult {
   changed: number;
   byRule: number[];
   skippedHuman: number;
+  extraChanged: number;
+  byField: number[];
 }
