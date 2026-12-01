@@ -53,6 +53,11 @@ pub struct Session {
 }
 
 impl Session {
+    /// Open another connection to the working copy. The caller must not assume a transaction.
+    pub fn connect(&self) -> AppResult<Connection> {
+        open_work(&self.work_path)
+    }
+
     pub fn dto(&self) -> FileSessionDto {
         FileSessionDto {
             path: self.path.as_ref().map(|p| display_path(p)),
@@ -176,7 +181,7 @@ pub fn close_internal(session: &mut Option<Session>, save: bool) -> AppResult<()
     if save {
         if cur.read_only {
             *session = Some(cur);
-            return Err(AppError::new("read_only", "ไฟล์เปิดแบบดูอย่างเดียว บันทึกไม่ได้"));
+            return Err(AppError::new("readonly", "ไฟล์เปิดแบบดูอย่างเดียว บันทึกไม่ได้"));
         }
         if cur.path.is_none() {
             *session = Some(cur);
@@ -337,7 +342,7 @@ pub fn save_document(session: &mut Option<Session>) -> AppResult<FileSessionDto>
         .as_mut()
         .ok_or_else(|| AppError::new("no_session", "ยังไม่ได้เปิดไฟล์"))?;
     if s.read_only {
-        return Err(AppError::new("read_only", "ไฟล์เปิดแบบดูอย่างเดียว บันทึกไม่ได้"));
+        return Err(AppError::new("readonly", "ไฟล์เปิดแบบดูอย่างเดียว บันทึกไม่ได้"));
     }
     let path = s
         .path
@@ -359,7 +364,7 @@ pub fn save_document_as(session: &mut Option<Session>, path: &Path) -> AppResult
         .as_mut()
         .ok_or_else(|| AppError::new("no_session", "ยังไม่ได้เปิดไฟล์"))?;
     if s.read_only {
-        return Err(AppError::new("read_only", "ไฟล์เปิดแบบดูอย่างเดียว บันทึกไม่ได้"));
+        return Err(AppError::new("readonly", "ไฟล์เปิดแบบดูอย่างเดียว บันทึกไม่ได้"));
     }
     // Release old lock if we held one.
     let old_path = s.path.clone();
@@ -400,7 +405,7 @@ pub fn mark_dirty(session: &mut Option<Session>) -> AppResult<FileSessionDto> {
         .as_mut()
         .ok_or_else(|| AppError::new("no_session", "ยังไม่ได้เปิดไฟล์"))?;
     if s.read_only {
-        return Err(AppError::new("read_only", "ไฟล์เปิดแบบดูอย่างเดียว"));
+        return Err(AppError::new("readonly", "ไฟล์เปิดแบบดูอย่างเดียว"));
     }
     if !s.dirty {
         s.dirty_since = Some(now_ms());
@@ -408,6 +413,45 @@ pub fn mark_dirty(session: &mut Option<Session>) -> AppResult<FileSessionDto> {
     s.dirty = true;
     write_recovery_meta(s)?;
     Ok(s.dto())
+}
+
+/// Read the open working copy. Does not mark the file dirty.
+pub fn read_document<T>(
+    session: &Option<Session>,
+    f: impl FnOnce(&Connection) -> AppResult<T>,
+) -> AppResult<T> {
+    let s = session
+        .as_ref()
+        .ok_or_else(|| AppError::new("no_session", "ยังไม่ได้เปิดไฟล์"))?;
+    let conn = open_work(&s.work_path)?;
+    f(&conn)
+}
+
+/// Run `f` in a transaction on the working copy, then mark the session dirty.
+pub fn write_document<T>(
+    session: &mut Option<Session>,
+    f: impl FnOnce(&Connection) -> AppResult<T>,
+) -> AppResult<(T, FileSessionDto)> {
+    let s = session
+        .as_mut()
+        .ok_or_else(|| AppError::new("no_session", "ยังไม่ได้เปิดไฟล์"))?;
+    if s.read_only {
+        return Err(AppError::new("readonly", "ไฟล์เปิดแบบดูอย่างเดียว"));
+    }
+    let mut conn = open_work(&s.work_path)?;
+    let value = {
+        let tx = conn.transaction()?;
+        let value = f(&tx)?;
+        tx.commit()?;
+        value
+    };
+    s.table_count = schema::table_count(&conn)?;
+    if !s.dirty {
+        s.dirty_since = Some(now_ms());
+    }
+    s.dirty = true;
+    write_recovery_meta(s)?;
+    Ok((value, s.dto()))
 }
 
 pub fn heartbeat(session: &mut Option<Session>) -> AppResult<Option<FileSessionDto>> {

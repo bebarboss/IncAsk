@@ -101,6 +101,9 @@ pub fn render(template: &str, json: &str) -> AppResult<String> {
 }
 
 pub fn export(conn: &Connection, scope: &Scope, project: (&str, &str), template: &str, out: &std::path::Path) -> AppResult<usize> {
+    if super::docsrc::is_v2(conn) {
+        return super::docsrc::export_html(conn, scope, project, template, out);
+    }
     let json = payload_json(conn, scope, project)?;
     let html = render(template, &json)?;
     std::fs::write(out, html.as_bytes())?;

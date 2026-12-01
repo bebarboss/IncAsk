@@ -1,4 +1,4 @@
-//! Empty v2 `.incask` SQLite schema (SPEC_v2 §2).
+//! v2 `.incask` SQLite schema (SPEC_v2 §2). Row storage `t_<id>` is created by `model`.
 
 use crate::errors::AppResult;
 use rusqlite::Connection;

@@ -41,6 +41,8 @@ interface Ctx {
   closeFile: (save: boolean) => Promise<void>;
   recoverFile: (id: string) => Promise<void>;
   markDirty: () => Promise<void>;
+  /** Refresh the open-file badge without changing the current view. */
+  noteSession: (s: FileSession) => void;
   fullscreen: boolean;
   setFullscreen: (v: boolean) => void;
   /** legacy .incask zip path waiting (v0.6 open) — kept for double-click until step 10 */
@@ -133,6 +135,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
     else setPage({ name: "start" });
   }, []);
 
+  const noteSession = useCallback((s: FileSession) => {
+    setSession(s);
+  }, []);
+
   const reload = useCallback(async () => {
     setLoadError(null);
     try {
@@ -142,6 +148,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
       applySession(cur);
       if (!s.setupDone) setPage({ name: "setup" });
       else if (!cur) setPage(initialPage());
+      else if (api.mock) {
+        const init = initialPage();
+        if (init.name === "document") setPage(init);
+      }
       setReady(true);
       if (s.setupDone) recheckGateway();
       // pending open: treat as v2 file open when possible
@@ -289,14 +299,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
     () => ({
       ready, loadError, info, settings, updateSettings, refreshSettings, gateway, recheckGateway,
       page, go, session, view, setView, settingsOpen, setSettingsOpen, settingsSection, setSettingsSection,
-      newFile, openFile, saveFile, saveFileAs, closeFile, recoverFile, markDirty,
+      newFile, openFile, saveFile, saveFileAs, closeFile, recoverFile, markDirty, noteSession,
       fullscreen, setFullscreen, incaskPath, setIncaskPath, toast, reload,
       projects, refreshProjects, activeProject, setActiveProject, jobs, exportOpen, setExportOpen,
     }),
     [
       ready, loadError, info, settings, updateSettings, refreshSettings, gateway, recheckGateway,
       page, go, session, view, setView, settingsOpen, settingsSection,
-      newFile, openFile, saveFile, saveFileAs, closeFile, recoverFile, markDirty,
+      newFile, openFile, saveFile, saveFileAs, closeFile, recoverFile, markDirty, noteSession,
       fullscreen, setFullscreen, incaskPath, toast, reload,
       projects, refreshProjects, activeProject, setActiveProject, jobs, exportOpen,
     ],

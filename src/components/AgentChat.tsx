@@ -1,0 +1,240 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  ChevronDown,
+  ChevronUp,
+  MessageSquare,
+  Send,
+  Sparkles,
+} from "lucide-react";
+import { th } from "../i18n/th";
+import { api } from "../lib/api";
+import type { ChatConfirmCard, ChatTurnPart, DocChatResult } from "../lib/types";
+
+export type AgentChatScope = "model" | "report";
+
+interface Message {
+  id: string;
+  role: "user" | "assistant";
+  text: string;
+  parts?: ChatTurnPart[];
+}
+
+interface Props {
+  scope: AgentChatScope;
+  className?: string;
+}
+
+function formatTokens(n?: number) {
+  if (n == null) return "—";
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
+  return String(n);
+}
+
+function ConfirmCard({
+  card,
+  onConfirm,
+  onCancel,
+}: {
+  card: ChatConfirmCard;
+  onConfirm: () => void;
+  onCancel: () => void;
+}) {
+  return (
+    <div className="agent-confirm" role="region" aria-label={card.title}>
+      <div className="agent-confirm-head">
+        <Sparkles size={16} strokeWidth={1.8} aria-hidden />
+        <strong>{card.title}</strong>
+      </div>
+      <p className="muted agent-confirm-detail">{card.detail}</p>
+      {(card.estimateTokens != null || card.estimateCost != null) && (
+        <div className="agent-confirm-est">
+          <span>
+            โทเคนประมาณ {formatTokens(card.estimateTokens)}
+            {card.estimateCost != null && ` · ~${card.estimateCost.toFixed(2)} บาท`}
+          </span>
+        </div>
+      )}
+      <div className="agent-confirm-actions">
+        <button type="button" className="btn" onClick={onCancel}>
+          {th.cancel}
+        </button>
+        <button type="button" className="btn btn-primary" onClick={onConfirm}>
+          {th.chatConfirmRun}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function PartsView({ parts }: { parts: ChatTurnPart[] }) {
+  return (
+  <div className="agent-parts">
+      {parts.map((p, i) => {
+        if (p.type === "text" && p.text) {
+          return <p key={i} className="agent-msg-text">{p.text}</p>;
+        }
+        if (p.type === "tool" && p.tool) {
+          return (
+            <div key={i} className="agent-tool" role="note">
+              <span className="mono">{p.tool.name}</span>
+              <span className="muted">{JSON.stringify(p.tool.args)}</span>
+            </div>
+          );
+        }
+        if (p.type === "confirm" && p.confirm) {
+          return (
+            <p key={i} className="muted agent-msg-text">
+              {p.confirm.title} — รอการยืนยัน
+            </p>
+          );
+        }
+        return null;
+      })}
+    </div>
+  );
+}
+
+export function AgentChat({ scope, className }: Props) {
+  const [open, setOpen] = useState(true);
+  const [input, setInput] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [messages, setMessages] = useState<Message[]>([
+    {
+      id: "welcome",
+      role: "assistant",
+      text: scope === "model" ? th.chatModelWelcome : th.chatReportWelcome,
+    },
+  ]);
+  const [pendingConfirm, setPendingConfirm] = useState<ChatConfirmCard | null>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+
+  const scrollEnd = useCallback(() => {
+    const el = listRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, []);
+
+  useEffect(() => {
+    scrollEnd();
+  }, [messages, open, pendingConfirm, scrollEnd]);
+
+  const applyResult = (result: DocChatResult) => {
+    const text = result.parts.filter((p) => p.type === "text" && p.text).map((p) => p.text).join("\n");
+    const confirm = result.parts.find((p) => p.type === "confirm")?.confirm ?? null;
+    setMessages((m) => [
+      ...m,
+      {
+        id: `a-${Date.now()}`,
+        role: "assistant",
+        text: text || th.chatNoReply,
+        parts: result.parts,
+      },
+    ]);
+    if (confirm) setPendingConfirm(confirm);
+  };
+
+  const send = async () => {
+    const text = input.trim();
+    if (!text || busy) return;
+    setInput("");
+    setBusy(true);
+    setPendingConfirm(null);
+    const history = messages
+      .filter((m) => m.id !== "welcome")
+      .slice(-8)
+      .map((m) => ({ role: m.role, text: m.text }));
+    setMessages((m) => [...m, { id: `u-${Date.now()}`, role: "user", text }]);
+    try {
+      const result = scope === "model" ? await api.modelChat(text, history) : await api.reportChat(text, history);
+      applyResult(result);
+    } catch (e) {
+      setMessages((m) => [
+        ...m,
+        { id: `err-${Date.now()}`, role: "assistant", text: e instanceof Object && "message" in e ? String((e as { message: string }).message) : String(e) },
+      ]);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const onConfirmRun = async () => {
+    if (!pendingConfirm) return;
+    setPendingConfirm(null);
+    setBusy(true);
+    try {
+      await api.runAnalysis("t_incidents", pendingConfirm.id.includes("new"));
+      setMessages((m) => [
+        ...m,
+        { id: `done-${Date.now()}`, role: "assistant", text: th.chatAnalysisDone },
+      ]);
+    } catch (e) {
+      setMessages((m) => [
+        ...m,
+        { id: `err-${Date.now()}`, role: "assistant", text: String(e) },
+      ]);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className={`agent-chat ${open ? "open" : "collapsed"} ${className ?? ""}`.trim()}>
+      <div className="agent-chat-bar">
+        <button
+          type="button"
+          className="agent-chat-toggle"
+          aria-expanded={open}
+          aria-label={open ? th.chatCollapse : th.chatExpand}
+          onClick={() => setOpen((v) => !v)}
+        >
+          <MessageSquare size={18} strokeWidth={1.8} aria-hidden />
+          <span>{scope === "model" ? th.chatModelTitle : th.chatReportTitle}</span>
+          {open ? <ChevronDown size={16} strokeWidth={1.8} /> : <ChevronUp size={16} strokeWidth={1.8} />}
+        </button>
+      </div>
+      {open && (
+        <div className="agent-chat-body">
+          <div className="agent-chat-msgs" ref={listRef}>
+            {messages.map((m) => (
+              <div key={m.id} className={`agent-msg ${m.role}`}>
+                {m.parts ? <PartsView parts={m.parts} /> : <p className="agent-msg-text">{m.text}</p>}
+              </div>
+            ))}
+            {pendingConfirm && (
+              <ConfirmCard
+                card={pendingConfirm}
+                onConfirm={onConfirmRun}
+                onCancel={() => setPendingConfirm(null)}
+              />
+            )}
+          </div>
+          <div className="agent-chat-input-row">
+            <input
+              className="agent-chat-input"
+              value={input}
+              placeholder={th.chatPlaceholder}
+              aria-label={th.chatPlaceholder}
+              disabled={busy}
+              onChange={(e) => setInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault();
+                  void send();
+                }
+              }}
+            />
+            <button
+              type="button"
+              className="btn btn-primary icon-btn"
+              aria-label={th.chatSend}
+              disabled={busy || !input.trim()}
+              onClick={() => void send()}
+            >
+              <Send size={18} strokeWidth={1.8} />
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

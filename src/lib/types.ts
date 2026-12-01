@@ -548,3 +548,240 @@ export interface CauseApplyResult {
   extraChanged: number;
   byField: number[];
 }
+
+// ------------------------------------------------------------------ v2 document: tables / model / data
+
+export type DocColumnKind = "text" | "number" | "date" | "bool";
+
+export interface DocColumn {
+  name: string;
+  kind: DocColumnKind;
+  key?: boolean;
+  hidden?: boolean;
+}
+
+export interface DocTableBox {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  collapsed?: boolean;
+}
+
+export interface DocTableSummary {
+  id: string;
+  name: string;
+  rowCount: number;
+  kind: "import" | "analysis";
+  box: DocTableBox;
+  columns: DocColumn[];
+}
+
+export interface DocTableDescribe extends DocTableSummary {
+  /** ≤ 5 sample rows for UI / chat schema */
+  sampleRows: Record<string, string>[];
+}
+
+export type RelationshipCardinality = "one_to_one" | "one_to_many" | "many_to_one";
+
+/** Spec relationship. `matchRate` is 0–1 (the canvas shows it as a percent). */
+export interface DocRelationship {
+  id: string;
+  fromTable: string;
+  fromCol: string;
+  toTable: string;
+  toCol: string;
+  cardinality: RelationshipCardinality;
+  matchRate: number | null;
+  active: boolean;
+}
+
+export type ColumnType = "text" | "number" | "date" | "datetime";
+export type TableKind = "imported" | "reference" | "analysis";
+export type Cardinality = RelationshipCardinality;
+
+export interface ModelColumn {
+  name: string;
+  displayName: string | null;
+  type: ColumnType;
+  dateFormat: string | null;
+  sort: number;
+}
+
+export interface ModelTable {
+  id: string;
+  name: string;
+  kind: TableKind;
+  keyColumn: string | null;
+  headerSignature: string | null;
+  boxX: number;
+  boxY: number;
+  collapsed: boolean;
+  sort: number;
+  rowCount: number;
+  /** Step 3 fills this. Step 2 returns 0 from Rust; mock may show a sample. */
+  pendingRows: number;
+  columns: ModelColumn[];
+}
+
+export interface TableDescription {
+  table: ModelTable;
+  sampleRows: string[][];
+}
+
+export interface ColumnPreview {
+  name: string;
+  type: ColumnType;
+  samples: string[];
+}
+
+export interface TableFilePreview {
+  fileName: string;
+  sheets: string[];
+  sheet: string;
+  columns: ColumnPreview[];
+  headerSignature: string;
+  dataRows: number;
+  matchedTableId: string | null;
+  suggestedName: string;
+}
+
+export interface ImportColumnSpec {
+  name: string;
+  type: string;
+  dateFormat?: string | null;
+}
+
+export interface ImportTableSpec {
+  path: string;
+  sheet: string | null;
+  name: string;
+  kind: "imported" | "reference";
+  keyColumn: string | null;
+  columns: ImportColumnSpec[];
+}
+
+export interface RowBatchResult {
+  table: ModelTable;
+  rowsNew: number;
+  rowsDuplicate: number;
+  rowsInvalid: number;
+  session: FileSession;
+}
+
+export interface SavedTable {
+  table: ModelTable;
+  session: FileSession;
+}
+
+export type ModelRelationship = DocRelationship;
+
+export interface SavedRelationship {
+  relationship: ModelRelationship;
+  session: FileSession;
+}
+
+export interface DocTableImportResult {
+  tableId: string;
+  name: string;
+  rowCount: number;
+  duplicateSkipped: number;
+}
+
+export interface DocTableQuery {
+  tableId: string;
+  offset: number;
+  limit: number;
+  search?: string;
+  /** visible column names from the field panel */
+  columns?: string[];
+}
+
+export interface DocTablePage {
+  total: number;
+  columns: DocColumn[];
+  rows: Record<string, string>[];
+}
+
+// ------------------------------------------------------------------ v2 report canvas
+
+export type ReportVisualType = "pivot" | "table" | "bar" | "stacked_bar" | "line" | "donut" | "card" | "slicer";
+
+export interface ReportPage {
+  id: string;
+  name: string;
+  sort: number;
+  width: number;
+  height: number;
+}
+
+export interface ReportVisual {
+  id: string;
+  pageId: string;
+  type: ReportVisualType;
+  title: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  fieldsJson: Record<string, unknown>;
+  formatJson: Record<string, unknown>;
+}
+
+export interface ReportVisualInput {
+  pageId: string;
+  type: ReportVisualType;
+  title?: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  fieldsJson?: Record<string, unknown>;
+  formatJson?: Record<string, unknown>;
+}
+
+export interface ReportVisualPatch {
+  title?: string;
+  x?: number;
+  y?: number;
+  w?: number;
+  h?: number;
+  fieldsJson?: Record<string, unknown>;
+  formatJson?: Record<string, unknown>;
+}
+
+// ------------------------------------------------------------------ v2 agent chat (model + report)
+
+export interface ChatToolCall {
+  name: string;
+  args: Record<string, unknown>;
+}
+
+export interface ChatConfirmCard {
+  id: string;
+  title: string;
+  detail: string;
+  estimateTokens?: number;
+  estimateCost?: number | null;
+}
+
+export interface ChatTurnPart {
+  type: "text" | "tool" | "confirm";
+  text?: string;
+  tool?: ChatToolCall;
+  confirm?: ChatConfirmCard;
+}
+
+export interface DocChatResult {
+  parts: ChatTurnPart[];
+  tokensIn: number;
+  tokensOut: number;
+}
+
+export interface AnalysisRunProgress {
+  runId: string;
+  status: "running" | "done" | "failed";
+  done: number;
+  total: number;
+  message?: string | null;
+}

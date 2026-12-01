@@ -11,6 +11,9 @@ const SOURCE_LABEL: [(&str, &str); 6] = [("ai", "AI"), ("cache", "แคช"), (
 
 /// `src_cols` = source-file columns the user added to the results table.
 pub fn export(conn: &Connection, scope: &Scope, src_cols: &[String], path: &Path) -> AppResult<usize> {
+    if super::docsrc::is_v2(conn) {
+        return super::docsrc::export_csv(conn, scope, path);
+    }
     let svcs = services(conn)?;
     let cats = category_columns(&svcs);
     let rows = tickets(conn, scope)?;

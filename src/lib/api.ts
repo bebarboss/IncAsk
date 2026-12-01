@@ -42,6 +42,25 @@ import type {
   TicketRow,
   UpdateInfo,
   UpdateProgress,
+  DocTableSummary,
+  DocTableDescribe,
+  ImportTableSpec,
+  ModelRelationship,
+  ModelTable,
+  RowBatchResult,
+  SavedRelationship,
+  SavedTable,
+  TableDescription,
+  TableFilePreview,
+  DocTableImportResult,
+  DocTableQuery,
+  DocTablePage,
+  ReportPage,
+  ReportVisual,
+  ReportVisualInput,
+  ReportVisualPatch,
+  DocChatResult,
+  AnalysisRunProgress,
 } from "./types";
 import { createMockBackend } from "./mock";
 
@@ -182,6 +201,41 @@ export interface Backend {
   getUiState(path: string): Promise<unknown>;
   setUiState(path: string, stateJson: unknown): Promise<void>;
   fileLockHeartbeat(): Promise<void>;
+  // v2 model / data / report (mock-first; Rust commands follow)
+  listDocTables(): Promise<DocTableSummary[]>;
+  describeDocTable(tableId: string): Promise<DocTableDescribe>;
+  importDocTable(path: string, sheet?: string | null): Promise<DocTableImportResult>;
+  /** SPEC_v2 step 2 — physical tables in the open `.incask`. */
+  listTables(): Promise<ModelTable[]>;
+  describeTable(tableId: string): Promise<TableDescription>;
+  previewTableFile(path: string, sheet: string | null): Promise<TableFilePreview>;
+  importTable(spec: ImportTableSpec): Promise<RowBatchResult>;
+  appendRows(tableId: string, path: string, sheet: string | null): Promise<RowBatchResult>;
+  renameTable(tableId: string, name: string): Promise<SavedTable>;
+  deleteTable(tableId: string): Promise<FileSession>;
+  setKeyColumn(tableId: string, column: string | null): Promise<SavedTable>;
+  setTableBox(tableId: string, x: number, y: number, collapsed: boolean): Promise<SavedTable>;
+  listRelationships(): Promise<ModelRelationship[]>;
+  createRelationship(fromTable: string, fromCol: string, toTable: string, toCol: string): Promise<SavedRelationship>;
+  updateRelationship(id: string, cardinality: string | null, active: boolean | null): Promise<SavedRelationship>;
+  deleteRelationship(id: string): Promise<FileSession>;
+  queryDocTable(q: DocTableQuery): Promise<DocTablePage>;
+  listReportPages(): Promise<ReportPage[]>;
+  createPage(name: string): Promise<ReportPage>;
+  listVisuals(pageId: string): Promise<ReportVisual[]>;
+  createVisual(input: ReportVisualInput): Promise<ReportVisual>;
+  updateVisual(id: string, patch: ReportVisualPatch): Promise<ReportVisual>;
+  deleteVisual(id: string): Promise<void>;
+  modelChat(message: string, history?: { role: "user" | "assistant"; text: string }[]): Promise<DocChatResult>;
+  reportChat(message: string, history?: { role: "user" | "assistant"; text: string }[]): Promise<DocChatResult>;
+  runAnalysis(tableId: string, newRowsOnly?: boolean): Promise<AnalysisRunProgress>;
+  /** Convert a v0.6 project sqlite (by id or path) into a new `.incask` at dest */
+  importLegacyProject(opts: { projectId?: string | null; path?: string | null; dest: string }): Promise<{
+    path: string;
+    importedRows: number;
+    referenceRows: number;
+    analysisRows: number;
+  }>;
   // config backup (step 10)
   /** projectIds null = every project */
   exportConfig(projectIds: string[] | null, path: string): Promise<number>;
@@ -318,6 +372,38 @@ function createTauriBackend(): Backend {
     getUiState: (path) => call("get_ui_state", { path }),
     setUiState: (path, stateJson) => call("set_ui_state", { path, stateJson }),
     fileLockHeartbeat: () => call("file_lock_heartbeat"),
+    listDocTables: () => call("list_doc_tables"),
+    describeDocTable: (tableId) => call("describe_doc_table", { tableId }),
+    importDocTable: (path, sheet) => call("import_doc_table", { path, sheet: sheet ?? null }),
+    listTables: () => call("list_tables"),
+    describeTable: (tableId) => call("describe_table", { tableId }),
+    previewTableFile: (path, sheet) => call("preview_table_file", { path, sheet }),
+    importTable: (spec) => call("import_table", { spec }),
+    appendRows: (tableId, path, sheet) => call("append_rows", { tableId, path, sheet }),
+    renameTable: (tableId, name) => call("rename_table", { tableId, name }),
+    deleteTable: (tableId) => call("delete_table", { tableId }),
+    setKeyColumn: (tableId, column) => call("set_key_column", { tableId, column }),
+    setTableBox: (tableId, x, y, collapsed) => call("set_table_box", { tableId, x, y, collapsed }),
+    listRelationships: () => call("list_relationships"),
+    createRelationship: (fromTable, fromCol, toTable, toCol) => call("create_relationship", { fromTable, fromCol, toTable, toCol }),
+    updateRelationship: (id, cardinality, active) => call("update_relationship", { id, cardinality, active }),
+    deleteRelationship: (id) => call("delete_relationship", { id }),
+    queryDocTable: (q) => call("query_doc_table", { query: q }),
+    listReportPages: () => call("list_report_pages"),
+    createPage: (name) => call("create_report_page", { name }),
+    listVisuals: (pageId) => call("list_visuals", { pageId }),
+    createVisual: (input) => call("create_visual", { input }),
+    updateVisual: (id, patch) => call("update_visual", { id, patch }),
+    deleteVisual: (id) => call("delete_visual", { id }),
+    modelChat: (message, history) => call("model_chat", { message, history: history ?? [] }),
+    reportChat: (message, history) => call("report_chat", { message, history: history ?? [] }),
+    runAnalysis: (tableId, newRowsOnly) => call("run_analysis", { tableId, newRowsOnly: !!newRowsOnly }),
+    importLegacyProject: (opts) =>
+      call("import_legacy_project", {
+        projectId: opts.projectId ?? null,
+        path: opts.path ?? null,
+        dest: opts.dest,
+      }),
     pickFile: async (filters) => {
       const { open } = await dialog;
       const r = await open({ multiple: false, directory: false, filters });

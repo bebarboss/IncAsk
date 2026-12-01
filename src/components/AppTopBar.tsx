@@ -131,6 +131,25 @@ export function AppTopBar() {
               <button role="menuitem" disabled={!session || session.readOnly} onClick={() => run(doSave)}>{th.fileSave}<kbd>Ctrl+S</kbd></button>
               <button role="menuitem" disabled={!session || session.readOnly} onClick={() => run(doSaveAs)}>{th.fileSaveAs}<kbd>Ctrl+Shift+S</kbd></button>
               <button role="menuitem" disabled={!session} onClick={() => run(askClose)}>{th.fileClose}<kbd>Ctrl+W</kbd></button>
+              <hr />
+              <button
+                role="menuitem"
+                onClick={() => run(async () => {
+                  const src = api.mock
+                    ? "C:\\Users\\demo\\AppData\\Roaming\\IncAsk\\projects\\p-demo.sqlite"
+                    : await api.pickFile([{ name: "IncAsk v0.6", extensions: ["sqlite"] }]);
+                  if (!src) return;
+                  const dest = api.mock
+                    ? "C:\\Users\\demo\\Documents\\นำเข้า_v06.incask"
+                    : await api.pickSavePath("นำเข้า.incask", [{ name: "IncAsk", extensions: ["incask"] }]);
+                  if (!dest) return;
+                  const r = await api.importLegacyProject({ path: src, dest });
+                  await app.openFile(r.path);
+                  app.toast(`นำเข้าแล้ว · ทิกเก็ต ${r.importedRows} · หมวด ${r.referenceRows}`);
+                })}
+              >
+                {th.fileImportLegacy}
+              </button>
             </div>
           )}
         </div>

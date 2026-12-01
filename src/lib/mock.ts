@@ -3,8 +3,16 @@
 //   ?page=setup|import|classify|results|summary|settings|app|usage   ?gateway=down
 
 import type { Backend, DrillCell, EventMap, EventName } from "./api";
+import { createModelStore } from "./mockModel";
 import type {
+  AnalysisRunProgress,
   ClassifyProgress,
+  DocChatResult,
+  DocTableDescribe,
+  DocTableImportResult,
+  DocTablePage,
+  DocTableQuery,
+  DocTableSummary,
   FileSession,
   GatewayInfo,
   GatewayStatus,
@@ -14,6 +22,10 @@ import type {
   RecentFile,
   RecentItem,
   RecoverableFile,
+  ReportPage,
+  ReportVisual,
+  ReportVisualInput,
+  ReportVisualPatch,
   Role,
   Service,
   Settings,
@@ -260,6 +272,29 @@ export function createMockBackend(): Backend {
     ],
   };
   let fileSession: FileSession | null = null;
+  const model = createModelStore();
+  const uiStates: Record<string, unknown> = {};
+  const pageParam = params.get("page");
+  if (pageParam === "model" || pageParam === "data" || pageParam === "report") {
+    model.seed("callcenter");
+    fileSession = {
+      path: "\\\\fileserver\\team\\CallCenter_2569.incask",
+      name: "CallCenter_2569.incask",
+      dirty: false,
+      readOnly: false,
+      lockedBy: null,
+      tableCount: model.count(),
+    };
+  }
+  const needFile = () => {
+    if (!fileSession) throw { code: "no_session", message: "ยังไม่ได้เปิดไฟล์" };
+  };
+  const touchFile = (): FileSession => {
+    needFile();
+    if (fileSession!.readOnly) throw { code: "readonly", message: "ไฟล์เปิดแบบดูอย่างเดียว" };
+    fileSession = { ...fileSession!, dirty: true, tableCount: model.count() };
+    return sessionDto();
+  };
   let recoverable: RecoverableFile[] = params.get("recover") === "1"
     ? [{ id: "rec-demo", path: "\\\\fileserver\\team\\CallCenter_2569.incask", name: "CallCenter_2569.incask", tableCount: 4, modifiedAt: Date.now() - 600_000 }]
     : [];
@@ -268,6 +303,148 @@ export function createMockBackend(): Backend {
     settings.recentFiles = [entry, ...settings.recentFiles.filter((r) => r.path.toLowerCase() !== path.toLowerCase())].slice(0, 20);
   };
   const sessionDto = (): FileSession => clone(fileSession!);
+
+  // ---------------------------------------------------------------- v2 .incask document (tables / report)
+  type MockDocTable = DocTableSummary & { rows: Record<string, string>[] };
+  const docTables: MockDocTable[] = [
+    {
+      id: "t_incidents",
+      name: "อินซิเดนต์",
+      kind: "import",
+      rowCount: 1284,
+      box: { x: 80, y: 100, w: 240, h: 280 },
+      columns: [
+        { name: "เลขอินซิเดนต์", kind: "text", key: true },
+        { name: "วันที่แจ้ง", kind: "date" },
+        { name: "เซอร์วิส", kind: "text" },
+        { name: "หัวข้อ", kind: "text" },
+        { name: "รายละเอียดปัญหา", kind: "text" },
+      ],
+      rows: PREVIEW_ROWS.map((r) =>
+        Object.fromEntries(PREVIEW_HEADERS.map((h, i) => [h, r[i] ?? ""])),
+      ),
+    },
+    {
+      id: "t_solutions",
+      name: "วิธีแก้",
+      kind: "import",
+      rowCount: 842,
+      box: { x: 420, y: 80, w: 220, h: 220 },
+      columns: [
+        { name: "เลขอินซิเดนต์", kind: "text", key: true },
+        { name: "วิธีแก้", kind: "text" },
+        { name: "ทีมรับผิดชอบ", kind: "text" },
+      ],
+      rows: PREVIEW_ROWS.slice(0, 6).map((r, i) => ({
+        "เลขอินซิเดนต์": r[0],
+        "วิธีแก้": SOLUTIONS[i % SOLUTIONS.length],
+        "ทีมรับผิดชอบ": ["NOC", "Field", "L2 Support"][i % 3],
+      })),
+    },
+    {
+      id: "t_analysis",
+      name: "วิเคราะห์หมวดหมู่",
+      kind: "analysis",
+      rowCount: 1284,
+      box: { x: 200, y: 360, w: 260, h: 240 },
+      columns: [
+        { name: "เลขอินซิเดนต์", kind: "text", key: true },
+        { name: "หัวข้อหลัก", kind: "text" },
+        { name: "หัวข้อย่อย", kind: "text" },
+        { name: "ความมั่นใจ", kind: "number" },
+        { name: "ที่มา", kind: "text" },
+      ],
+      rows: PREVIEW_ROWS.map((r, i) => ({
+        "เลขอินซิเดนต์": r[0],
+        "หัวข้อหลัก": ["การเชื่อมต่อ", "คุณภาพภาพ", "บิลและค่าบริการ"][i % 3],
+        "หัวข้อย่อย": ["เน็ตหลุด", "ภาพกระตุก", "บิลผิด"][i % 3],
+        "ความมั่นใจ": String(0.72 + (i % 5) * 0.05),
+        "ที่มา": i % 2 === 0 ? "AI" : "แคช",
+      })),
+    },
+  ];
+  const reportPages: ReportPage[] = [
+    { id: "pg-summary", name: "สรุปภาพรวม", sort: 0, width: 1280, height: 720 },
+    { id: "pg-detail", name: "รายละเอียด", sort: 1, width: 1280, height: 720 },
+  ];
+  let reportVisuals: ReportVisual[] = [
+    {
+      id: "vis-1",
+      pageId: "pg-summary",
+      type: "card",
+      title: "จำนวนอินซิเดนต์",
+      x: 40,
+      y: 40,
+      w: 200,
+      h: 120,
+      fieldsJson: { measure: "count", table: "t_incidents" },
+      formatJson: { value: "1,284" },
+    },
+    {
+      id: "vis-2",
+      pageId: "pg-summary",
+      type: "pivot",
+      title: "อินซิเดนต์ตามเซอร์วิส",
+      x: 280,
+      y: 40,
+      w: 520,
+      h: 320,
+      fieldsJson: { rows: ["เซอร์วิส"], values: ["count"] },
+      formatJson: { heat: true },
+    },
+    {
+      id: "vis-3",
+      pageId: "pg-summary",
+      type: "donut",
+      title: "สัดส่วนหมวดหมู่",
+      x: 840,
+      y: 40,
+      w: 360,
+      h: 320,
+      fieldsJson: { legend: "หัวข้อหลัก", table: "t_analysis" },
+      formatJson: {},
+    },
+    {
+      id: "vis-4",
+      pageId: "pg-detail",
+      type: "table",
+      title: "ตารางอินซิเดนต์",
+      x: 40,
+      y: 40,
+      w: 900,
+      h: 400,
+      fieldsJson: { table: "t_incidents", columns: ["เลขอินซิเดนต์", "วันที่แจ้ง", "เซอร์วิส", "หัวข้อ"] },
+      formatJson: {},
+    },
+  ];
+  const genTableRows = (tableId: string, count: number): Record<string, string>[] => {
+    const base = docTables.find((t) => t.id === tableId);
+    if (!base) return [];
+    const out: Record<string, string>[] = [];
+    for (let i = 0; i < count; i++) {
+      const src = base.rows[i % base.rows.length];
+      const row: Record<string, string> = {};
+      for (const c of base.columns) {
+        if (c.name === "เลขอินซิเดนต์" && i >= base.rows.length) {
+          row[c.name] = `INC0${102400 + i}`;
+        } else if (c.name === "วันที่แจ้ง" && i >= base.rows.length) {
+          row[c.name] = `${String((i % 28) + 1).padStart(2, "0")}/10/2569`;
+        } else {
+          row[c.name] = src?.[c.name] ?? "";
+        }
+      }
+      out.push(row);
+    }
+    return out;
+  };
+  const tableRowCache: Record<string, Record<string, string>[]> = {};
+  const allRows = (tableId: string) => {
+    const t = docTables.find((x) => x.id === tableId);
+    if (!t) return [];
+    if (!tableRowCache[tableId]) tableRowCache[tableId] = genTableRows(tableId, t.rowCount);
+    return tableRowCache[tableId];
+  };
+
   let gateway: GatewayInfo = {
     groupName: "Gosoft Agent Gateway",
     url: DEFAULT_GATEWAY_URL,
@@ -929,6 +1106,7 @@ export function createMockBackend(): Backend {
     fileSession: async () => (fileSession ? clone(fileSession) : null),
     fileNew: async () => {
       await wait(80);
+      model.clear();
       fileSession = {
         path: null,
         name: "ไม่มีชื่อ.incask",
@@ -943,13 +1121,15 @@ export function createMockBackend(): Backend {
       await wait(120);
       const name = path.split(/[/\\]/).pop() || "file.incask";
       const readOnly = path.toLowerCase().includes("readonly");
+      const low = name.toLowerCase();
+      model.seed(low.includes("noc") ? "noc" : low.includes("branch") ? "branch" : "callcenter");
       fileSession = {
         path,
         name,
         dirty: false,
         readOnly,
         lockedBy: readOnly ? { user: "Suda", machine: "NB-SUDA", pid: 4242, heartbeatAt: Date.now() } : null,
-        tableCount: name.includes("CallCenter") ? 4 : 2,
+        tableCount: model.count(),
       };
       if (!readOnly) touchRecent(path, name, fileSession.tableCount);
       return sessionDto();
@@ -976,6 +1156,7 @@ export function createMockBackend(): Backend {
     },
     fileClose: async () => {
       await wait(40);
+      model.clear();
       fileSession = null;
     },
     fileMarkDirty: async () => {
@@ -994,22 +1175,315 @@ export function createMockBackend(): Backend {
       const rec = recoverable.find((r) => r.id === id);
       if (!rec) throw { code: "not_found", message: "ไม่พบสำเนากู้คืน" };
       recoverable = recoverable.filter((r) => r.id !== id);
+      model.seed("callcenter");
       fileSession = {
         path: rec.path,
         name: rec.name,
         dirty: true,
         readOnly: false,
         lockedBy: null,
-        tableCount: rec.tableCount,
+        tableCount: model.count(),
       };
       return sessionDto();
     },
     discardRecovery: async (id) => {
       recoverable = recoverable.filter((r) => r.id !== id);
     },
-    getUiState: async () => ({}),
-    setUiState: async () => {},
+    getUiState: async (path) => clone(uiStates[path] ?? {}),
+    setUiState: async (path, stateJson) => {
+      uiStates[path] = clone(stateJson);
+    },
     fileLockHeartbeat: async () => {},
+    listDocTables: async () => {
+      await wait(60);
+      return clone(docTables.map(({ rows: _r, ...m }) => m));
+    },
+    describeDocTable: async (tableId) => {
+      await wait(80);
+      const t = docTables.find((x) => x.id === tableId);
+      if (!t) throw { code: "not_found", message: "ไม่พบตาราง" };
+      const { rows, ...meta } = t;
+      const describe: DocTableDescribe = {
+        ...meta,
+        sampleRows: rows.slice(0, 5).map((r) => ({ ...r })),
+      };
+      return clone(describe);
+    },
+    importDocTable: async (path) => {
+      await wait(350);
+      const id = `t_imp_${Date.now().toString(36)}`;
+      const name = path.split(/[/\\]/).pop()?.replace(/\.[^.]+$/, "") || "ตารางใหม่";
+      const rowCount = 120 + Math.floor(Math.random() * 80);
+      const cols = PREVIEW_HEADERS.slice(0, 6).map((h, i) => ({
+        name: h,
+        kind: (i === 1 ? "date" : "text") as import("./types").DocColumnKind,
+        key: i === 0,
+      }));
+      const rows = genTableRows("t_incidents", Math.min(8, rowCount));
+      const tbl: MockDocTable = {
+        id,
+        name,
+        kind: "import",
+        rowCount,
+        box: { x: 60 + docTables.length * 40, y: 60 + docTables.length * 30, w: 240, h: 260 },
+        columns: cols,
+        rows,
+      };
+      docTables.push(tbl);
+      delete tableRowCache[id];
+      if (fileSession) {
+        fileSession = { ...fileSession, tableCount: docTables.length, dirty: true };
+      }
+      const res: DocTableImportResult = { tableId: id, name, rowCount, duplicateSkipped: 3 };
+      return clone(res);
+    },
+    listTables: async () => {
+      needFile();
+      await wait(40);
+      return model.list();
+    },
+    describeTable: async (tableId) => {
+      needFile();
+      await wait(40);
+      return model.describe(tableId);
+    },
+    previewTableFile: async (path, sheet) => {
+      needFile();
+      await wait(80);
+      return model.preview(path, sheet);
+    },
+    importTable: async (spec) => {
+      needFile();
+      if (fileSession!.readOnly) throw { code: "readonly", message: "ไฟล์เปิดแบบดูอย่างเดียว" };
+      await wait(200);
+      const batch = model.importTable(spec);
+      return { ...batch, session: touchFile() };
+    },
+    appendRows: async (tableId, path, sheet) => {
+      needFile();
+      if (fileSession!.readOnly) throw { code: "readonly", message: "ไฟล์เปิดแบบดูอย่างเดียว" };
+      await wait(160);
+      const batch = model.append(tableId, path, sheet);
+      return { ...batch, session: touchFile() };
+    },
+    renameTable: async (tableId, name) => {
+      needFile();
+      if (fileSession!.readOnly) throw { code: "readonly", message: "ไฟล์เปิดแบบดูอย่างเดียว" };
+      const table = model.rename(tableId, name);
+      return { table, session: touchFile() };
+    },
+    deleteTable: async (tableId) => {
+      needFile();
+      if (fileSession!.readOnly) throw { code: "readonly", message: "ไฟล์เปิดแบบดูอย่างเดียว" };
+      model.delete(tableId);
+      return touchFile();
+    },
+    setKeyColumn: async (tableId, column) => {
+      needFile();
+      if (fileSession!.readOnly) throw { code: "readonly", message: "ไฟล์เปิดแบบดูอย่างเดียว" };
+      const table = model.setKey(tableId, column);
+      return { table, session: touchFile() };
+    },
+    setTableBox: async (tableId, x, y, collapsed) => {
+      needFile();
+      if (fileSession!.readOnly) throw { code: "readonly", message: "ไฟล์เปิดแบบดูอย่างเดียว" };
+      const table = model.setBox(tableId, x, y, collapsed);
+      return { table, session: touchFile() };
+    },
+    listRelationships: async () => {
+      needFile();
+      await wait(30);
+      return model.listRels();
+    },
+    createRelationship: async (fromTable, fromCol, toTable, toCol) => {
+      needFile();
+      if (fileSession!.readOnly) throw { code: "readonly", message: "ไฟล์เปิดแบบดูอย่างเดียว" };
+      const relationship = model.createRel(fromTable, fromCol, toTable, toCol);
+      return { relationship, session: touchFile() };
+    },
+    updateRelationship: async (id, cardinality, active) => {
+      needFile();
+      if (fileSession!.readOnly) throw { code: "readonly", message: "ไฟล์เปิดแบบดูอย่างเดียว" };
+      const relationship = model.updateRel(id, cardinality, active);
+      return { relationship, session: touchFile() };
+    },
+    deleteRelationship: async (id) => {
+      needFile();
+      if (fileSession!.readOnly) throw { code: "readonly", message: "ไฟล์เปิดแบบดูอย่างเดียว" };
+      model.deleteRel(id);
+      return touchFile();
+    },
+    queryDocTable: async (q: DocTableQuery) => {
+      await wait(70);
+      const t = docTables.find((x) => x.id === q.tableId);
+      if (!t) throw { code: "not_found", message: "ไม่พบตาราง" };
+      let rows = allRows(q.tableId);
+      const term = (q.search ?? "").trim().toLowerCase();
+      if (term) {
+        rows = rows.filter((r) => Object.values(r).some((v) => v.toLowerCase().includes(term)));
+      }
+      const cols = q.columns?.length
+        ? t.columns.filter((c) => q.columns!.includes(c.name))
+        : t.columns.filter((c) => !c.hidden);
+      const total = rows.length;
+      const slice = rows.slice(q.offset, q.offset + q.limit).map((r) => {
+        const row: Record<string, string> = {};
+        for (const c of cols) row[c.name] = r[c.name] ?? "";
+        return row;
+      });
+      const page: DocTablePage = { total, columns: cols, rows: slice };
+      return clone(page);
+    },
+    listReportPages: async () => {
+      await wait(50);
+      return clone(reportPages.sort((a, b) => a.sort - b.sort));
+    },
+    createPage: async (name) => {
+      await wait(80);
+      const pg: ReportPage = {
+        id: `pg-${Date.now().toString(36)}`,
+        name: name.trim() || `หน้า ${reportPages.length + 1}`,
+        sort: reportPages.length,
+        width: 1280,
+        height: 720,
+      };
+      reportPages.push(pg);
+      return clone(pg);
+    },
+    listVisuals: async (pageId) => {
+      await wait(50);
+      return clone(reportVisuals.filter((v) => v.pageId === pageId));
+    },
+    createVisual: async (input: ReportVisualInput) => {
+      await wait(80);
+      const vis: ReportVisual = {
+        id: `vis-${Date.now().toString(36)}`,
+        pageId: input.pageId,
+        type: input.type,
+        title: input.title ?? input.type,
+        x: input.x,
+        y: input.y,
+        w: input.w,
+        h: input.h,
+        fieldsJson: input.fieldsJson ?? {},
+        formatJson: input.formatJson ?? {},
+      };
+      reportVisuals.push(vis);
+      return clone(vis);
+    },
+    updateVisual: async (id, patch: ReportVisualPatch) => {
+      await wait(60);
+      const i = reportVisuals.findIndex((v) => v.id === id);
+      if (i < 0) throw { code: "not_found", message: "ไม่พบวิชวล" };
+      reportVisuals[i] = {
+        ...reportVisuals[i],
+        ...patch,
+        fieldsJson: patch.fieldsJson ?? reportVisuals[i].fieldsJson,
+        formatJson: patch.formatJson ?? reportVisuals[i].formatJson,
+      };
+      return clone(reportVisuals[i]);
+    },
+    deleteVisual: async (id) => {
+      await wait(50);
+      reportVisuals = reportVisuals.filter((v) => v.id !== id);
+    },
+    modelChat: async (message) => {
+      await wait(280);
+      const low = message.toLowerCase();
+      const parts: DocChatResult["parts"] = [
+        { type: "text", text: "รับคำสั่งแล้ว — ผมจะใช้เครื่องมือในไฟล์เท่านั้น (mock)" },
+      ];
+      if (/วิเคราะห์|analysis|จัดหมวด/.test(low)) {
+        parts.push({
+          type: "confirm",
+          confirm: {
+            id: "confirm-run",
+            title: "รันวิเคราะห์หมวดหมู่",
+            detail: "จะประมวลผลทุกแถวในตารางอินซิเดนต์ที่ยังไม่มีผลลัพธ์ (mock)",
+            estimateTokens: 842_000,
+            estimateCost: 12.4,
+          },
+        });
+      } else if (/เชื่อม|relationship|join/.test(low)) {
+        parts.push({
+          type: "tool",
+          tool: { name: "create_relationship", args: { from: "t_incidents", to: "t_solutions", column: "เลขอินซิเดนต์" } },
+        });
+        parts.push({ type: "text", text: "สร้างความสัมพันธ์ 1:หลาย · จับคู่ได้ประมาณ 96% (mock)" });
+      } else {
+        parts.push({
+          type: "tool",
+          tool: { name: "describe_table", args: { table: "t_incidents" } },
+        });
+        parts.push({ type: "text", text: "ตารางอินซิเดนต์มี 1,284 แถว — คีย์คือเลขอินซิเดนต์ (mock)" });
+      }
+      return { parts, tokensIn: 420, tokensOut: 180 };
+    },
+    reportChat: async (message) => {
+      await wait(240);
+      const parts: DocChatResult["parts"] = [{ type: "text", text: "กำลังจัดวางรายงานตามคำสั่ง (mock)" }];
+      if (/pivot|สรุป|ตารางไขว้/.test(message)) {
+        parts.push({
+          type: "tool",
+          tool: { name: "create_visual", args: { type: "pivot", page: "pg-summary" } },
+        });
+        parts.push({ type: "text", text: "เพิ่ม Pivot อินซิเดนต์ตามเซอร์วิสบนหน้าสรุปแล้ว" });
+      } else {
+        parts.push({
+          type: "tool",
+          tool: { name: "create_visual", args: { type: "card", page: "pg-summary" } },
+        });
+      }
+      return { parts, tokensIn: 310, tokensOut: 120 };
+    },
+    runAnalysis: async (tableId, newRowsOnly) => {
+      await wait(100);
+      const total = newRowsOnly ? 48 : 128;
+      const runId = `run-${Date.now().toString(36)}`;
+      let done = 0;
+      const tick = () => {
+        done = Math.min(total, done + Math.ceil(total / 8));
+        const prog: AnalysisRunProgress = {
+          runId,
+          status: done >= total ? "done" : "running",
+          done,
+          total,
+          message: done >= total ? "เสร็จแล้ว" : "กำลังจัดหมวด…",
+        };
+        emit("classify://progress", {
+          runId,
+          projectId: "doc",
+          fileName: tableId,
+          patternName: "analysis",
+          status: done >= total ? "done" : "running",
+          total,
+          done,
+          ai: done,
+          cached: 0,
+          low: 0,
+          error: 0,
+          etaSec: done >= total ? 0 : Math.ceil((total - done) / 12),
+          concurrency: 8,
+          recent: [],
+        } as ClassifyProgress);
+        return prog;
+      };
+      let prog = tick();
+      while (prog.status === "running") {
+        await wait(120);
+        prog = tick();
+      }
+      return clone(prog);
+    },
+    importLegacyProject: async (opts) => {
+      await wait(200);
+      return {
+        path: opts.dest,
+        importedRows: 1740,
+        referenceRows: 42,
+        analysisRows: 1680,
+      };
+    },
     pickFile: async () => "C:\\Users\\me\\Downloads\\incident_report_oct2026.xlsx",
     pickSavePath: async (name) => `C:\\Users\\me\\Downloads\\${name}`,
     on: async (event, cb) => {

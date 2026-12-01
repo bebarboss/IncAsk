@@ -11,7 +11,9 @@ import { useApp } from "./state";
 import { ErrorState, Logo, Modal, SkeletonList } from "./components/ui";
 import SetupPage from "./pages/Setup";
 import StartPage from "./pages/StartPage";
-import PlaceholderView from "./pages/PlaceholderView";
+import ModelView from "./pages/ModelView";
+import DataView from "./pages/DataView";
+import ReportView from "./pages/ReportView";
 import AppSettingsPage from "./pages/AppSettings";
 
 export default function App() {
@@ -71,9 +73,11 @@ export default function App() {
           )}
           {updateOpen && update && <UpdateDialog info={update} onClose={() => setUpdateOpen(false)} />}
           {page.name === "start" && <StartPage />}
-          {page.name === "document" && session && (
-            <PlaceholderView view={page.view} />
+          {page.name === "document" && session && page.view === "report" && (
+            <ReportView present={app.fullscreen} onPresentChange={app.setFullscreen} />
           )}
+          {page.name === "document" && session && page.view === "data" && <DataView />}
+          {page.name === "document" && session && page.view === "model" && <ModelView />}
         </main>
       </div>
       {settingsOpen && (
