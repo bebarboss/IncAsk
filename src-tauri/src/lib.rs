@@ -7,6 +7,7 @@ pub mod commands;
 pub mod config;
 pub mod config_backup;
 pub mod db;
+pub mod document;
 pub mod errors;
 pub mod export;
 pub mod gateway_test;
@@ -123,6 +124,21 @@ pub fn run() {
             commands::export_config,
             commands::config_diff,
             commands::config_apply,
+            commands::file_session,
+            commands::file_new,
+            commands::file_open,
+            commands::file_save,
+            commands::file_save_as,
+            commands::file_close,
+            commands::file_mark_dirty,
+            commands::list_recent_files,
+            commands::remove_recent_file,
+            commands::list_recoverable,
+            commands::recover_file,
+            commands::discard_recovery,
+            commands::get_ui_state,
+            commands::set_ui_state,
+            commands::file_lock_heartbeat,
             updater::check_update,
             updater::install_update,
         ])

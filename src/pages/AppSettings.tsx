@@ -20,18 +20,20 @@ const SECTIONS: [AppSection, string][] = [
   ["about", "เกี่ยวกับและอัปเดต"],
 ];
 
-export default function AppSettingsPage({ section }: { section: AppSection }) {
-  const { go } = useApp();
+export default function AppSettingsPage({ section, dialog }: { section: AppSection; dialog?: boolean }) {
+  const { setSettingsSection } = useApp();
   return (
-    <div className="page">
-      <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-        <h1 className="page-title">ตั้งค่าโปรแกรม</h1>
-        <p className="muted">ใช้กับทุกโปรเจกต์ในเครื่องนี้</p>
-      </div>
+    <div className={dialog ? "settings-in-dialog" : "page"}>
+      {!dialog && (
+        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+          <h1 className="page-title">ตั้งค่าโปรแกรม</h1>
+          <p className="muted">ใช้กับทุกไฟล์ในเครื่องนี้</p>
+        </div>
+      )}
       <div className="settings-layout">
         <nav className="settings-nav" aria-label="หมวดการตั้งค่า">
           {SECTIONS.map(([id, label]) => (
-            <button key={id} aria-current={section === id ? "page" : undefined} onClick={() => go({ name: "app", section: id })}>{label}</button>
+            <button key={id} aria-current={section === id ? "page" : undefined} onClick={() => setSettingsSection(id)}>{label}</button>
           ))}
         </nav>
         <div className="settings-main">
@@ -133,8 +135,12 @@ function GatewaySection({ highlight }: { highlight: boolean }) {
       </div>
       <div className="form-grid">
         <div className="field">
-          <label htmlFor="as-model">โมเดลที่ใช้จัดหมวด</label>
+          <label htmlFor="as-model">โมเดลจัดหมวด</label>
           <select id="as-model" className="select mono" value={app.settings.model} onChange={(e) => app.updateSettings({ model: e.target.value })}>
+            {modelList.map((m) => <option key={m} value={m}>{m}</option>)}
+          </select>
+          <label htmlFor="as-chat-model">โมเดลแชทสั่งงาน</label>
+          <select id="as-chat-model" className="select mono" value={app.settings.chatModel} onChange={(e) => app.updateSettings({ chatModel: e.target.value })}>
             {modelList.map((m) => <option key={m} value={m}>{m}</option>)}
           </select>
         </div>

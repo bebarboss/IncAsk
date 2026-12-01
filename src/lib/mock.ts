@@ -5,12 +5,15 @@
 import type { Backend, DrillCell, EventMap, EventName } from "./api";
 import type {
   ClassifyProgress,
+  FileSession,
   GatewayInfo,
   GatewayStatus,
   ImportPreview,
   KeyUsage,
   Project,
+  RecentFile,
   RecentItem,
+  RecoverableFile,
   Role,
   Service,
   Settings,
@@ -249,7 +252,22 @@ export function createMockBackend(): Backend {
     lastTestAt: Date.now() - 86_400_000,
     lastTestOk: true,
     lastTestModel: "godev1",
+    chatModel: "godev1",
+    recentFiles: [
+      { path: "\\\\fileserver\\team\\CallCenter_2569.incask", name: "CallCenter_2569.incask", tableCount: 4, modifiedAt: Date.now() - 3_600_000 },
+      { path: "C:\\Users\\navarin\\Documents\\NOC_Q4_2569.incask", name: "NOC_Q4_2569.incask", tableCount: 3, modifiedAt: Date.now() - 86_400_000 },
+      { path: "C:\\Users\\somchai\\Desktop\\Branch_Ticket_2569.incask", name: "Branch_Ticket_2569.incask", tableCount: 2, modifiedAt: Date.now() - 172_800_000 },
+    ],
   };
+  let fileSession: FileSession | null = null;
+  let recoverable: RecoverableFile[] = params.get("recover") === "1"
+    ? [{ id: "rec-demo", path: "\\\\fileserver\\team\\CallCenter_2569.incask", name: "CallCenter_2569.incask", tableCount: 4, modifiedAt: Date.now() - 600_000 }]
+    : [];
+  const touchRecent = (path: string, name: string, tableCount: number) => {
+    const entry: RecentFile = { path, name, tableCount, modifiedAt: Date.now() };
+    settings.recentFiles = [entry, ...settings.recentFiles.filter((r) => r.path.toLowerCase() !== path.toLowerCase())].slice(0, 20);
+  };
+  const sessionDto = (): FileSession => clone(fileSession!);
   let gateway: GatewayInfo = {
     groupName: "Gosoft Agent Gateway",
     url: DEFAULT_GATEWAY_URL,
@@ -908,6 +926,90 @@ export function createMockBackend(): Backend {
     },
     mergeIncask: async (projectId, _path, takeTheirs) => { await wait(500); const c = projectId === "cc-a" ? 1740 : 0; return { added: 1740 - c, replaced: takeTheirs ? c : 0, kept: takeTheirs ? 0 : c, servicesAdded: 0 }; },
     pendingOpenFile: async () => null,
+    fileSession: async () => (fileSession ? clone(fileSession) : null),
+    fileNew: async () => {
+      await wait(80);
+      fileSession = {
+        path: null,
+        name: "ไม่มีชื่อ.incask",
+        dirty: true,
+        readOnly: false,
+        lockedBy: null,
+        tableCount: 0,
+      };
+      return sessionDto();
+    },
+    fileOpen: async (path) => {
+      await wait(120);
+      const name = path.split(/[/\\]/).pop() || "file.incask";
+      const readOnly = path.toLowerCase().includes("readonly");
+      fileSession = {
+        path,
+        name,
+        dirty: false,
+        readOnly,
+        lockedBy: readOnly ? { user: "Suda", machine: "NB-SUDA", pid: 4242, heartbeatAt: Date.now() } : null,
+        tableCount: name.includes("CallCenter") ? 4 : 2,
+      };
+      if (!readOnly) touchRecent(path, name, fileSession.tableCount);
+      return sessionDto();
+    },
+    fileSave: async () => {
+      await wait(100);
+      if (!fileSession) throw { code: "no_session", message: "ยังไม่ได้เปิดไฟล์" };
+      if (fileSession.readOnly) throw { code: "readonly", message: "ไฟล์เปิดแบบดูอย่างเดียว บันทึกไม่ได้" };
+      if (!fileSession.path) throw { code: "need_path", message: "ยังไม่มีที่เก็บไฟล์ — ใช้บันทึกเป็น…" };
+      const savedPath = fileSession.path;
+      fileSession = { ...fileSession, dirty: false };
+      touchRecent(savedPath, fileSession.name, fileSession.tableCount);
+      recoverable = recoverable.filter((r) => r.path !== savedPath);
+      return sessionDto();
+    },
+    fileSaveAs: async (path) => {
+      await wait(120);
+      if (!fileSession) throw { code: "no_session", message: "ยังไม่ได้เปิดไฟล์" };
+      if (fileSession.readOnly) throw { code: "readonly", message: "ไฟล์เปิดแบบดูอย่างเดียว บันทึกไม่ได้" };
+      const name = path.split(/[/\\]/).pop() || "file.incask";
+      fileSession = { ...fileSession, path, name, dirty: false, readOnly: false, lockedBy: null };
+      touchRecent(path, name, fileSession.tableCount);
+      return sessionDto();
+    },
+    fileClose: async () => {
+      await wait(40);
+      fileSession = null;
+    },
+    fileMarkDirty: async () => {
+      if (!fileSession) throw { code: "no_session", message: "ยังไม่ได้เปิดไฟล์" };
+      if (fileSession.readOnly) throw { code: "readonly", message: "ไฟล์เปิดแบบดูอย่างเดียว" };
+      fileSession = { ...fileSession, dirty: true };
+      return sessionDto();
+    },
+    listRecentFiles: async () => clone(settings.recentFiles),
+    removeRecentFile: async (path) => {
+      settings.recentFiles = settings.recentFiles.filter((r) => r.path.toLowerCase() !== path.toLowerCase());
+      return clone(settings.recentFiles);
+    },
+    listRecoverable: async () => clone(recoverable),
+    recoverFile: async (id) => {
+      const rec = recoverable.find((r) => r.id === id);
+      if (!rec) throw { code: "not_found", message: "ไม่พบสำเนากู้คืน" };
+      recoverable = recoverable.filter((r) => r.id !== id);
+      fileSession = {
+        path: rec.path,
+        name: rec.name,
+        dirty: true,
+        readOnly: false,
+        lockedBy: null,
+        tableCount: rec.tableCount,
+      };
+      return sessionDto();
+    },
+    discardRecovery: async (id) => {
+      recoverable = recoverable.filter((r) => r.id !== id);
+    },
+    getUiState: async () => ({}),
+    setUiState: async () => {},
+    fileLockHeartbeat: async () => {},
     pickFile: async () => "C:\\Users\\me\\Downloads\\incident_report_oct2026.xlsx",
     pickSavePath: async (name) => `C:\\Users\\me\\Downloads\\${name}`,
     on: async (event, cb) => {

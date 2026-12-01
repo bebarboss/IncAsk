@@ -27,18 +27,24 @@ pub struct AppState {
     pub pending_open: Mutex<Option<String>>,
     pub projects: Mutex<Registry>,
     pub status: Mutex<GatewayStatus>,
+    /// v2 open document (working copy)
+    pub document: Mutex<Option<crate::document::Session>>,
 }
 
 impl AppState {
     pub fn new() -> AppResult<Self> {
         std::fs::create_dir_all(config::data_dir())?;
         std::fs::create_dir_all(config::projects_dir())?;
+        std::fs::create_dir_all(config::work_dir())?;
+        std::fs::create_dir_all(config::recovery_dir())?;
+        std::fs::create_dir_all(config::ui_state_dir())?;
         Ok(Self {
             settings: Mutex::new(Settings::load()),
             jobs: Mutex::new(std::collections::HashMap::new()),
             pending_open: Mutex::new(incask_arg(std::env::args())),
             projects: Mutex::new(Registry::load(&config::projects_dir())?),
             status: Mutex::new(GatewayStatus { state: "unknown".into(), message: None, checked_at: 0 }),
+            document: Mutex::new(None),
         })
     }
 }
@@ -84,11 +90,18 @@ pub fn save_settings(state: S<'_>, settings: Settings) -> AppResult<Settings> {
 /// the connection-test bookkeeping. Choosing a model other than the one last tested clears the result.
 pub fn merge_settings(cur: &Settings, incoming: Settings) -> Settings {
     let keep = cur.last_test_model.as_deref() == Some(incoming.model.trim());
+    let chat_model = if incoming.chat_model.trim().is_empty() {
+        cur.chat_model.clone()
+    } else {
+        incoming.chat_model.clone()
+    };
     Settings {
         gateway_url: cur.gateway_url.clone(),
         last_test_at: if keep { cur.last_test_at } else { None },
         last_test_ok: if keep { cur.last_test_ok } else { None },
         last_test_model: if keep { cur.last_test_model.clone() } else { None },
+        recent_files: cur.recent_files.clone(),
+        chat_model,
         ..incoming
     }
     .sanitize()
@@ -900,6 +913,130 @@ pub fn config_apply(state: S<'_>, path: String) -> AppResult<Vec<crate::config_b
     crate::config_backup::apply(&mut state.projects.lock(), &file)
 }
 
+// ------------------------------------------------------------------ v2 document / file session
+
+#[tauri::command]
+pub fn file_session(state: S<'_>) -> Option<crate::document::FileSessionDto> {
+    state.document.lock().as_ref().map(|s| s.dto())
+}
+
+#[tauri::command]
+pub fn file_new(state: S<'_>, path: Option<String>) -> AppResult<crate::document::FileSessionDto> {
+    let mut doc = state.document.lock();
+    if doc.is_some() {
+        return Err(AppError::new("session_open", "มีไฟล์เปิดอยู่แล้ว — ปิดไฟล์นี้ก่อน"));
+    }
+    let dto = match path.filter(|p| !p.trim().is_empty()) {
+        None => crate::document::session::new_document(&mut doc)?,
+        Some(raw) => {
+            let path = std::path::PathBuf::from(raw);
+            if path.exists() {
+                return Err(AppError::new("file_exists", "มีไฟล์นี้อยู่แล้ว"));
+            }
+            crate::document::session::new_document(&mut doc)?;
+            match crate::document::session::save_document_as(&mut doc, &path) {
+                Ok(dto) => dto,
+                Err(e) => {
+                    let _ = crate::document::session::close_internal(&mut doc, false);
+                    return Err(e);
+                }
+            }
+        }
+    };
+    *state.settings.lock() = Settings::load();
+    Ok(dto)
+}
+
+#[tauri::command]
+pub fn file_open(state: S<'_>, path: String) -> AppResult<crate::document::FileSessionDto> {
+    let mut doc = state.document.lock();
+    let dto = crate::document::session::open_document(&mut doc, std::path::Path::new(&path))?;
+    *state.settings.lock() = Settings::load();
+    Ok(dto)
+}
+
+#[tauri::command]
+pub fn file_save(state: S<'_>) -> AppResult<crate::document::FileSessionDto> {
+    let mut doc = state.document.lock();
+    let dto = crate::document::session::save_document(&mut doc)?;
+    *state.settings.lock() = Settings::load();
+    Ok(dto)
+}
+
+#[tauri::command]
+pub fn file_save_as(state: S<'_>, path: String) -> AppResult<crate::document::FileSessionDto> {
+    let mut doc = state.document.lock();
+    let dto = crate::document::session::save_document_as(&mut doc, std::path::Path::new(&path))?;
+    *state.settings.lock() = Settings::load();
+    Ok(dto)
+}
+
+#[tauri::command]
+pub fn file_close(state: S<'_>, save: bool) -> AppResult<()> {
+    let mut doc = state.document.lock();
+    crate::document::session::close_internal(&mut doc, save)?;
+    *state.settings.lock() = Settings::load();
+    Ok(())
+}
+
+#[tauri::command]
+pub fn file_mark_dirty(state: S<'_>) -> AppResult<crate::document::FileSessionDto> {
+    let mut doc = state.document.lock();
+    crate::document::session::mark_dirty(&mut doc)
+}
+
+#[tauri::command]
+pub fn list_recent_files(state: S<'_>) -> Vec<config::RecentFile> {
+    state.settings.lock().recent_files.clone()
+}
+
+#[tauri::command]
+pub fn remove_recent_file(state: S<'_>, path: String) -> AppResult<Vec<config::RecentFile>> {
+    let mut s = state.settings.lock();
+    s.recent_files.retain(|r| !r.path.replace('/', "\\").eq_ignore_ascii_case(&path.replace('/', "\\")));
+    s.save()?;
+    Ok(s.recent_files.clone())
+}
+
+#[tauri::command]
+pub fn list_recoverable(state: S<'_>) -> AppResult<Vec<crate::document::RecoverableDto>> {
+    let doc = state.document.lock();
+    let skip = doc.as_ref().map(crate::document::session::session_recovery_id);
+    crate::document::session::list_recoverable(skip.as_deref())
+}
+
+#[tauri::command]
+pub fn recover_file(state: S<'_>, id: String) -> AppResult<crate::document::FileSessionDto> {
+    let mut doc = state.document.lock();
+    crate::document::session::recover_file(&mut doc, &id)
+}
+
+#[tauri::command]
+pub fn discard_recovery(state: S<'_>, id: String) -> AppResult<()> {
+    let doc = state.document.lock();
+    if doc.as_ref().map(crate::document::session::session_recovery_id).as_deref() == Some(id.as_str()) {
+        return Err(AppError::new("in_use", "ไฟล์นี้กำลังเปิดอยู่"));
+    }
+    drop(doc);
+    crate::document::session::discard_recovery(&id)
+}
+
+#[tauri::command]
+pub fn get_ui_state(path: String) -> AppResult<Option<serde_json::Value>> {
+    crate::document::session::get_ui_state(std::path::Path::new(&path))
+}
+
+#[tauri::command]
+pub fn set_ui_state(path: String, value: serde_json::Value) -> AppResult<()> {
+    crate::document::session::set_ui_state(std::path::Path::new(&path), &value)
+}
+
+#[tauri::command]
+pub fn file_lock_heartbeat(state: S<'_>) -> AppResult<Option<crate::document::FileSessionDto>> {
+    let mut doc = state.document.lock();
+    crate::document::session::heartbeat(&mut doc)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -939,5 +1076,34 @@ mod tests {
         let cur = Settings { model: "godev1".into(), last_test_at: Some(5), last_test_ok: Some(true), last_test_model: Some("gothink1".into()), ..Settings::default() };
         let s = merge_settings(&cur, Settings { model: "gothink1".into(), ..cur.clone() });
         assert_eq!((s.last_test_at, s.last_test_ok), (Some(5), Some(true)));
+    }
+
+    #[test]
+    fn save_settings_keeps_recent_files_and_blank_chat_model() {
+        let cur = Settings {
+            chat_model: "gothink1".into(),
+            recent_files: vec![config::RecentFile {
+                path: r"C:\work\a.incask".into(),
+                name: "a.incask".into(),
+                table_count: 2,
+                modified_at: 10,
+            }],
+            ..Settings::default()
+        };
+        let incoming = Settings {
+            chat_model: "  ".into(),
+            recent_files: Vec::new(),
+            theme: "dark".into(),
+            ..cur.clone()
+        };
+        let s = merge_settings(&cur, incoming);
+        assert_eq!(s.recent_files.len(), 1);
+        assert_eq!(s.recent_files[0].path, r"C:\work\a.incask");
+        assert_eq!(s.chat_model, "gothink1");
+        assert_eq!(s.theme, "dark");
+
+        let named = merge_settings(&s, Settings { chat_model: "godev2".into(), ..s.clone() });
+        assert_eq!(named.chat_model, "godev2");
+        assert_eq!(named.recent_files.len(), 1);
     }
 }

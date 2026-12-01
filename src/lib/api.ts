@@ -6,12 +6,15 @@ import type {
   AppError,
   AppInfo,
   ClassifyProgress,
+  FileSession,
   GatewayInfo,
   GatewayStatus,
   ImportPreview,
   ImportSummary,
   ImportResult,
   DateOrder,
+  RecentFile,
+  RecoverableFile,
   ReportPattern,
   TrialResult,
   ExportScope,
@@ -163,6 +166,22 @@ export interface Backend {
   mergeIncask(projectId: string, path: string, takeTheirs: boolean): Promise<MergeResult>;
   /** a .incask the app was started with (double-click), once */
   pendingOpenFile(): Promise<string | null>;
+  // v2 document session
+  fileSession(): Promise<FileSession | null>;
+  fileNew(): Promise<FileSession>;
+  fileOpen(path: string): Promise<FileSession>;
+  fileSave(): Promise<FileSession>;
+  fileSaveAs(path: string): Promise<FileSession>;
+  fileClose(save: boolean): Promise<void>;
+  fileMarkDirty(): Promise<FileSession>;
+  listRecentFiles(): Promise<RecentFile[]>;
+  removeRecentFile(path: string): Promise<RecentFile[]>;
+  listRecoverable(): Promise<RecoverableFile[]>;
+  recoverFile(id: string): Promise<FileSession>;
+  discardRecovery(id: string): Promise<void>;
+  getUiState(path: string): Promise<unknown>;
+  setUiState(path: string, stateJson: unknown): Promise<void>;
+  fileLockHeartbeat(): Promise<void>;
   // config backup (step 10)
   /** projectIds null = every project */
   exportConfig(projectIds: string[] | null, path: string): Promise<number>;
@@ -284,6 +303,21 @@ function createTauriBackend(): Backend {
     importIncask: (path, name) => call("import_incask", { path, name }),
     mergeIncask: (projectId, path, takeTheirs) => call("merge_incask", { projectId, path, takeTheirs }),
     pendingOpenFile: () => call("pending_open_file"),
+    fileSession: () => call("file_session"),
+    fileNew: () => call("file_new"),
+    fileOpen: (path) => call("file_open", { path }),
+    fileSave: () => call("file_save"),
+    fileSaveAs: (path) => call("file_save_as", { path }),
+    fileClose: (save) => call("file_close", { save }),
+    fileMarkDirty: () => call("file_mark_dirty"),
+    listRecentFiles: () => call("list_recent_files"),
+    removeRecentFile: (path) => call("remove_recent_file", { path }),
+    listRecoverable: () => call("list_recoverable"),
+    recoverFile: (id) => call("recover_file", { id }),
+    discardRecovery: (id) => call("discard_recovery", { id }),
+    getUiState: (path) => call("get_ui_state", { path }),
+    setUiState: (path, stateJson) => call("set_ui_state", { path, stateJson }),
+    fileLockHeartbeat: () => call("file_lock_heartbeat"),
     pickFile: async (filters) => {
       const { open } = await dialog;
       const r = await open({ multiple: false, directory: false, filters });

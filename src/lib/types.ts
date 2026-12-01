@@ -33,6 +33,39 @@ export interface Settings {
   lastTestAt: number | null;
   lastTestOk: boolean | null;
   lastTestModel: string | null;
+  chatModel: string;
+  recentFiles: RecentFile[];
+}
+
+export interface RecentFile {
+  path: string;
+  name: string;
+  tableCount: number;
+  modifiedAt: number;
+}
+
+export interface LockHolder {
+  user: string;
+  machine: string;
+  pid: number;
+  heartbeatAt: number;
+}
+
+export interface FileSession {
+  path: string | null;
+  name: string;
+  dirty: boolean;
+  readOnly: boolean;
+  lockedBy: LockHolder | null;
+  tableCount: number;
+}
+
+export interface RecoverableFile {
+  id: string;
+  path: string | null;
+  name: string;
+  tableCount: number;
+  modifiedAt: number;
 }
 
 /** The frontend only learns whether a key exists and its last 4 characters. */

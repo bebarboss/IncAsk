@@ -258,7 +258,7 @@ function ReadyStep({ onBack }: { onBack: () => void }) {
   const app = useApp();
   const finish = async () => {
     await app.updateSettings({ setupDone: true });
-    app.go({ name: "project", tab: "import" });
+    app.go({ name: "start" });
     app.recheckGateway();
   };
   return (
@@ -272,12 +272,11 @@ function ReadyStep({ onBack }: { onBack: () => void }) {
           <div><span className="k">ชื่อ</span><span>{app.settings.userName || "—"}</span></div>
           <div><span className="k">Gateway</span><span className="mono">{app.settings.gatewayUrl}</span></div>
           <div><span className="k">โมเดล</span><span className="mono">{app.settings.model}</span></div>
-          <div><span className="k">โปรเจกต์</span><span>{app.projects.length ? app.projects.map((p) => p.name).join(", ") : "ยังไม่มี (สร้างทีหลังได้)"}</span></div>
         </div>
       </section>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
         <button className="btn btn-lg btn-ghost" onClick={onBack}>‹ ย้อนกลับ</button>
-        <button className="btn btn-lg btn-primary" onClick={finish}>นำเข้าไฟล์แรก <ArrowRight size={17} strokeWidth={2} aria-hidden="true" /></button>
+        <button className="btn btn-lg btn-primary" onClick={finish}>เริ่มใช้งาน <ArrowRight size={17} strokeWidth={2} aria-hidden="true" /></button>
       </div>
     </>
   );
