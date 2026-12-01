@@ -85,7 +85,9 @@
   "plugins": {
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEQ3NDg3MDQ2NzA4NTVEOEEKUldTS1hZVndSbkJJMXdnSlcveHFaYy9tR1ppcDVjbXdYK3VQTHNNUE8ydE50VGcrYnVLRXQzOEwK",
-      "endpoints": [],
+      "endpoints": [
+        "https://github.com/bebarboss/IncAsk/releases/latest/download/latest.json"
+      ],
       "windows": {
         "installMode": "passive"
       }

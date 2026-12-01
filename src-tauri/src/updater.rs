@@ -1,6 +1,5 @@
 //! In-app updates via tauri-plugin-updater (ported from DocAsk).
-//! The update URL comes from Settings (`updateUrl`), defaulting to INCASK_UPDATE_URL at build time.
-//! Endpoint and pubkey ship empty — IT fills them in (SPEC §16).
+//! Settings `updateUrl` wins; otherwise `INCASK_UPDATE_URL` at build time, else GitHub Releases.
 
 use crate::commands::AppState;
 use crate::errors::{AppError, AppResult};
@@ -8,10 +7,14 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, Url};
 use tauri_plugin_updater::UpdaterExt;
 
+/// GitHub Releases `latest.json` (override with `$env:INCASK_UPDATE_URL=...` at build).
+pub const GITHUB_UPDATE_URL: &str =
+    "https://github.com/bebarboss/IncAsk/releases/latest/download/latest.json";
+
 /// Override at build time: `$env:INCASK_UPDATE_URL="https://.../latest.json"; npm run tauri build`
 pub const DEFAULT_UPDATE_URL: &str = match option_env!("INCASK_UPDATE_URL") {
-    Some(u) => u,
-    None => "",
+    Some(u) if !u.is_empty() => u,
+    _ => GITHUB_UPDATE_URL,
 };
 
 #[derive(Debug, Clone, Serialize)]

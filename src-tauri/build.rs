@@ -7,5 +7,6 @@ fn main() {
         let _ = std::fs::write(&report, "<!doctype html><title>IncAsk</title><p>ยังไม่ได้ build รายงาน — รัน npm run build:report</p>\n");
     }
     println!("cargo:rerun-if-changed=resources/report.html");
+    println!("cargo:rerun-if-env-changed=INCASK_UPDATE_URL");
     tauri_build::build()
 }
