@@ -108,6 +108,7 @@ export function AgentChat({ scope, className }: Props) {
   ]);
   const [pendingConfirm, setPendingConfirm] = useState<ChatConfirmCard | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
 
   const scrollEnd = useCallback(() => {
     const el = listRef.current;
@@ -118,7 +119,7 @@ export function AgentChat({ scope, className }: Props) {
     scrollEnd();
   }, [messages, open, pendingConfirm, scrollEnd]);
 
-  const applyResult = (result: DocChatResult) => {
+  const applyResult = useCallback((result: DocChatResult) => {
     const text = result.parts.filter((p) => p.type === "text" && p.text).map((p) => p.text).join("\n");
     const confirm = result.parts.find((p) => p.type === "confirm")?.confirm ?? null;
     setMessages((m) => [
@@ -131,31 +132,61 @@ export function AgentChat({ scope, className }: Props) {
       },
     ]);
     if (confirm) setPendingConfirm(confirm);
-  };
+  }, []);
 
-  const send = async () => {
-    const text = input.trim();
-    if (!text || busy) return;
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
+
+  const sendText = useCallback(async (raw: string) => {
+    const text = raw.trim();
+    if (!text || busyRef.current) return;
     setInput("");
     setBusy(true);
     setPendingConfirm(null);
-    const history = messages
-      .filter((m) => m.id !== "welcome")
+    setOpen(true);
+    const history = messagesRef.current
+      .filter((x) => x.id !== "welcome")
       .slice(-8)
-      .map((m) => ({ role: m.role, text: m.text }));
+      .map((x) => ({ role: x.role, text: x.text }));
     setMessages((m) => [...m, { id: `u-${Date.now()}`, role: "user", text }]);
     try {
-      const result = scope === "model" ? await api.modelChat(text, history) : await api.reportChat(text, history);
+      const result = scope === "model"
+        ? await api.modelChat(text, history)
+        : await api.reportChat(text, history);
       applyResult(result);
     } catch (e) {
-      setMessages((m) => [
-        ...m,
+      setMessages((prev) => [
+        ...prev,
         { id: `err-${Date.now()}`, role: "assistant", text: e instanceof Object && "message" in e ? String((e as { message: string }).message) : String(e) },
       ]);
     } finally {
       setBusy(false);
     }
+  }, [applyResult, scope]);
+
+  const send = async () => {
+    await sendText(input);
   };
+
+  useEffect(() => {
+    const onPrefill = (e: Event) => {
+      const detail = (e as CustomEvent<{ scope?: string; text?: string; send?: boolean }>).detail;
+      if (!detail || (detail.scope && detail.scope !== scope)) return;
+      const text = detail.text?.trim();
+      if (!text) return;
+      setOpen(true);
+      if (detail.send) {
+        void sendText(text);
+      } else {
+        setInput(text);
+        window.setTimeout(() => inputRef.current?.focus(), 0);
+      }
+    };
+    window.addEventListener("incask:agent-prefill", onPrefill);
+    return () => window.removeEventListener("incask:agent-prefill", onPrefill);
+  }, [scope, sendText]);
 
   const onConfirmRun = async () => {
     if (!pendingConfirm) return;
@@ -210,6 +241,7 @@ export function AgentChat({ scope, className }: Props) {
           </div>
           <div className="agent-chat-input-row">
             <input
+              ref={inputRef}
               className="agent-chat-input"
               value={input}
               placeholder={th.chatPlaceholder}

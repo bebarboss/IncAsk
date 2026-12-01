@@ -599,6 +599,10 @@ code { font-family: var(--mono); font-size: 12.5px; background: var(--code); col
 .rail-item.selected { background: var(--accent-soft); color: var(--accent-ink); }
 
 .start-page { display: flex; flex-direction: column; height: 100%; background: var(--bg); }
+.start-page.is-busy { cursor: progress; }
+.start-busy { display: inline-flex; align-items: center; gap: 8px; margin: 0; min-height: 24px; }
+.spin { animation: spin 0.8s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
 .start-top { padding: 18px 28px 0; }
 .start-body { flex: 1; display: grid; grid-template-columns: 1.2fr 0.9fr; gap: 28px; padding: 24px 28px 32px; min-height: 0; }
 .start-main { display: flex; flex-direction: column; gap: 18px; min-width: 0; }
@@ -782,7 +786,13 @@ code { font-family: var(--mono); font-size: 12.5px; background: var(--code); col
 .kind-badge.reference { background: var(--accent-soft); color: var(--accent-ink); }
 .kind-badge.analysis { background: var(--accent-soft); color: var(--accent-ink); }
 .model-pending {
+  display: block;
+  width: calc(100% - 24px);
   margin: 0 12px 10px;
+  border: 0;
+  text-align: left;
+  cursor: pointer;
+  font: inherit;
   font-size: 12px;
   font-weight: 600;
   color: var(--text-2);
@@ -790,6 +800,8 @@ code { font-family: var(--mono); font-size: 12.5px; background: var(--code); col
   border-radius: 8px;
   padding: 6px 8px;
 }
+.model-pending:disabled { opacity: 0.6; cursor: default; }
+.model-pending:not(:disabled):hover { filter: brightness(0.97); }
 .model-ghost {
   position: fixed;
   z-index: 50;
@@ -1015,15 +1027,40 @@ code { font-family: var(--mono); font-size: 12.5px; background: var(--code); col
   display: flex;
   flex-direction: column;
   min-height: 0;
+  transition: width 0.15s ease;
 }
+.report-pages-panel.collapsed,
+.report-right-panel.collapsed {
+  width: 44px;
+  align-items: center;
+  padding-top: 8px;
+}
+.report-panel-actions { display: flex; align-items: center; gap: 2px; }
+.report-rail-btn {
+  width: 36px;
+  min-height: 72px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+  padding: 8px 0;
+}
+.report-rail-btn:hover { background: var(--hover); color: var(--text); }
 .report-pages-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   padding: 10px 10px 6px;
   border-bottom: 1px solid var(--border-soft);
+  gap: 8px;
 }
-.report-pages-head h2 { margin: 0; font-size: 14px; }
+.report-pages-head h2 { margin: 0; font-size: 14px; flex: 1; min-width: 0; }
 .report-pages-list { list-style: none; margin: 0; padding: 6px; overflow: auto; flex: 1; }
 .report-pages-list button {
   width: 100%;
@@ -1051,20 +1088,30 @@ code { font-family: var(--mono); font-size: 12.5px; background: var(--code); col
   flex: none;
   display: flex;
   align-items: center;
-  gap: 12px;
-  flex-wrap: wrap;
+  gap: 10px;
+  flex-wrap: nowrap;
   padding: 8px 12px;
   border-bottom: 1px solid var(--border);
   background: var(--surface);
+  overflow-x: auto;
 }
 .report-toolbar-modes,
-.report-toolbar-zoom { display: flex; align-items: center; gap: 8px; }
+.report-toolbar-zoom { display: flex; align-items: center; gap: 8px; flex: none; }
 .report-toolbar-add {
   display: flex;
   align-items: center;
   gap: 6px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   flex: 1;
+  min-width: 0;
+}
+.report-toolbar-add .btn {
+  flex: none;
+  white-space: nowrap;
+}
+.report-toolbar-add > .muted {
+  flex: none;
+  white-space: nowrap;
 }
 .report-canvas { padding: 16px; display: flex; align-items: flex-start; justify-content: center; }
 .report-page-canvas {
@@ -1120,6 +1167,7 @@ code { font-family: var(--mono); font-size: 12.5px; background: var(--code); col
   display: flex;
   flex-direction: column;
   min-height: 0;
+  transition: width 0.15s ease;
 }
 .report-tabs {
   display: flex;
@@ -1139,6 +1187,8 @@ code { font-family: var(--mono); font-size: 12.5px; background: var(--code); col
 }
 .report-tabs button.selected { color: var(--accent-ink); box-shadow: inset 0 -2px 0 var(--accent); }
 .report-panel-body { flex: 1; overflow: auto; padding: 12px; font-size: 13px; display: flex; flex-direction: column; gap: 6px; }
+.report-kv { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.report-kv li { display: flex; flex-direction: column; gap: 2px; padding-bottom: 8px; border-bottom: 1px solid var(--border-soft); }
 .report-panel-label { margin: 8px 0 0; font-size: 12px; font-weight: 700; color: var(--text-2); }
 .report-json {
   margin: 0;
@@ -1234,5 +1284,8 @@ code { font-family: var(--mono); font-size: 12.5px; background: var(--code); col
   background: var(--surface-2);
   color: var(--text);
 }
-.model-view,
+.doc-view.model-view,
+.doc-view.report-view { position: relative; }
+.doc-view.model-view .canvas-surface { padding-bottom: 88px; }
+.doc-view.report-view .report-center { padding-bottom: 72px; }
 .report-view .report-center { position: relative; }

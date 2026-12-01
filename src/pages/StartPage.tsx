@@ -1,6 +1,6 @@
 // หน้าเริ่มต้น (SPEC_v2 §1, artboard 0): สร้างใหม่ / เปิด / เปิดล่าสุด / กู้คืน
 import { useEffect, useMemo, useState } from "react";
-import { FilePlus2, FolderOpen, RotateCcw, Search, X } from "lucide-react";
+import { FilePlus2, FolderOpen, Loader2, RotateCcw, Search, X } from "lucide-react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { api, errMsg } from "../lib/api";
 import type { RecentFile, RecoverableFile } from "../lib/types";
@@ -14,6 +14,12 @@ function fmtWhen(ms: number): string {
   } catch {
     return "—";
   }
+}
+
+function shortPath(path: string): string {
+  const t = path.trim();
+  if (t.length <= 42) return t;
+  return `${t.slice(0, 18)}…${t.slice(-18)}`;
 }
 
 export default function StartPage() {
@@ -66,7 +72,7 @@ export default function StartPage() {
   };
 
   return (
-    <div className="start-page">
+    <div className={`start-page${busy ? " is-busy" : ""}`} aria-busy={busy}>
       <header className="start-top">
         <Logo />
       </header>
@@ -77,10 +83,10 @@ export default function StartPage() {
             <div className="start-recover" role="status">
               <RotateCcw size={18} strokeWidth={1.8} aria-hidden="true" />
               <div className="start-recover-text">
-                <strong>พบงานที่ยังไม่ได้บันทึก</strong>
-                <span className="muted">
-                  {recoverable[0].name}
-                  {recoverable[0].path ? ` · ${recoverable[0].path}` : ""} · {fmtWhen(recoverable[0].modifiedAt)}
+                <strong>พบงานที่ยังไม่ได้บันทึกของ {recoverable[0].name}</strong>
+                <span className="muted" title={recoverable[0].path || undefined}>
+                  {recoverable[0].path ? `${shortPath(recoverable[0].path)} · ` : ""}
+                  {fmtWhen(recoverable[0].modifiedAt)}
                 </span>
               </div>
               <button
@@ -101,6 +107,12 @@ export default function StartPage() {
           )}
 
           <h1 className="start-title">เริ่มงาน</h1>
+          {busy && (
+            <p className="start-busy muted" role="status">
+              <Loader2 size={16} strokeWidth={1.8} className="spin" aria-hidden />
+              กำลังเปิดไฟล์…
+            </p>
+          )}
           <div className="start-actions">
             <button className="start-card" disabled={busy} onClick={() => run(async () => { await app.newFile(); })}>
               <span className="start-card-icon primary" aria-hidden="true"><FilePlus2 size={22} strokeWidth={1.8} /></span>
@@ -155,7 +167,7 @@ export default function StartPage() {
                   <span className="inc-badge" aria-hidden="true">INC</span>
                   <span className="start-recent-meta">
                     <span className="start-recent-name">{f.name}</span>
-                    <span className="muted mono">{f.path}</span>
+                    <span className="muted mono" title={f.path}>{shortPath(f.path)}</span>
                     <span className="muted">{f.tableCount} ตาราง · {fmtWhen(f.modifiedAt)}</span>
                   </span>
                 </button>

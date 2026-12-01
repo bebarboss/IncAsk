@@ -61,4 +61,15 @@ export class UndoStack {
   get size() {
     return this.undoList.length;
   }
+
+  get undoLabel() {
+    return this.undoList[this.undoList.length - 1]?.label ?? "";
+  }
+
+  get redoLabel() {
+    return this.redoList[this.redoList.length - 1]?.label ?? "";
+  }
 }
+
+/** Shared document undo stack (top bar + model/report edits). */
+export const docUndo = new UndoStack();

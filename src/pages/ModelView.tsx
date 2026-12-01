@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
-import { ChevronDown, ChevronUp, ChevronsDown, Import, Maximize2, Minus, Plus } from "lucide-react";
+import { ChevronDown, ChevronUp, ChevronsDown, Import, Maximize2, Minus, Plus, Sparkles } from "lucide-react";
+import { AgentChat } from "../components/AgentChat";
 import { ConfirmDialog, Modal } from "../components/ui";
+import { docUndo } from "../components/UndoStack";
 import { th } from "../i18n/th";
 import { api, errMsg } from "../lib/api";
 import type { ModelRelationship, ModelTable, RowBatchResult, TableFilePreview, TableKind } from "../lib/types";
@@ -164,7 +166,8 @@ export default function ModelView() {
       }
     })();
     return () => { alive = false; };
-  }, [app.session?.path, app.session?.tableCount, app.session?.dirty]);
+    // reload when file or table count changes — not on every dirty tick (avoids wipe during drag/import)
+  }, [app.session?.path, app.session?.tableCount]);
 
   useEffect(() => {
     const gen = ++viewGen.current;
@@ -451,8 +454,22 @@ export default function ModelView() {
         const hit = raw ? parseAnchor(raw) : null;
         if (!hit || hit[0] === tableId) return;
         api.createRelationship(tableId, col, hit[0], hit[1]).then((saved) => {
+          const rel = saved.relationship;
           app.noteSession(saved.session);
-          setRels((list) => [...list.filter((r) => r.id !== saved.relationship.id), saved.relationship]);
+          setRels((list) => [...list.filter((r) => r.id !== rel.id), rel]);
+          docUndo.push({
+            label: th.modelRelEdit,
+            undo: async () => {
+              const session = await api.deleteRelationship(rel.id);
+              app.noteSession(session);
+              setRels((list) => list.filter((r) => r.id !== rel.id));
+            },
+            redo: async () => {
+              const again = await api.createRelationship(rel.fromTable, rel.fromCol, rel.toTable, rel.toCol);
+              app.noteSession(again.session);
+              setRels((list) => [...list.filter((r) => r.id !== again.relationship.id), again.relationship]);
+            },
+          });
         }).catch((err) => app.toast(errMsg(err)));
       },
     );
@@ -623,13 +640,42 @@ export default function ModelView() {
     return geom.cols[anchorKey(tableId, col)] ?? geom.boxes[tableId];
   }
 
+  const askAnalysis = (send = false) => {
+    window.dispatchEvent(new CustomEvent("incask:agent-prefill", {
+      detail: { scope: "model", text: th.modelChatPrefill, send },
+    }));
+  };
+
+  const runPendingAnalysis = async (table: ModelTable) => {
+    if (readOnly) return;
+    try {
+      await api.runAnalysis(table.id, true);
+      app.toast(th.chatAnalysisDone);
+      const [t] = await Promise.all([api.listTables()]);
+      setTables(t);
+      void app.markDirty();
+    } catch (e) {
+      app.toast(errMsg(e));
+    }
+  };
+
   return (
-    <div className="doc-view">
+    <div className="doc-view model-view">
       <div className="doc-view-toolbar">
         <div className="doc-toolbar-group">
           <button type="button" className="btn btn-primary" disabled={readOnly} title={readOnly ? th.modelReadOnly : undefined} onClick={() => void pickAndPreview()}>
             <Import size={16} strokeWidth={1.8} />
             {th.modelImport}
+          </button>
+          <button
+            type="button"
+            className="btn"
+            disabled={readOnly}
+            title={th.modelRunAnalysisHint}
+            onClick={() => askAnalysis(true)}
+          >
+            <Sparkles size={16} strokeWidth={1.8} aria-hidden />
+            {th.modelRunAnalysis}
           </button>
           <span className="doc-toolbar-meta muted">{tables.length.toLocaleString("th-TH")} {th.modelTableCount}</span>
           {loadErr && <span className="form-error" role="alert">{loadErr}</span>}
@@ -726,7 +772,7 @@ export default function ModelView() {
                 {!table.collapsed && (
                   <>
                     <ul className="model-table-cols">
-                      {table.columns.map((col) => (
+                      {(table.columns ?? []).map((col) => (
                         <li
                           key={col.name}
                           className={col.name === table.keyColumn ? "key-col" : undefined}
@@ -739,9 +785,14 @@ export default function ModelView() {
                       ))}
                     </ul>
                     {table.pendingRows > 0 && (
-                      <span className="model-pending">
+                      <button
+                        type="button"
+                        className="model-pending"
+                        disabled={readOnly}
+                        onClick={() => void runPendingAnalysis(table)}
+                      >
                         {th.modelPending} {table.pendingRows.toLocaleString("th-TH")} แถว · {th.modelUpdateHint}
-                      </span>
+                      </button>
                     )}
                   </>
                 )}
@@ -954,6 +1005,8 @@ export default function ModelView() {
           }}
         />
       )}
+
+      <AgentChat scope="model" />
     </div>
   );
 }
