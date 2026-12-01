@@ -2,6 +2,7 @@
 //! Ported from DocAsk (config.rs): data_dir/read_json/write_json, gateway URL rules and the
 //! default model list. DocAsk's models.json/VS Code import, embedding and chat options are dropped;
 //! IncAsk keeps the Gateway URL inside app.json (SPEC §4.1).
+//! v2 working copies live under `%LOCALAPPDATA%\IncAsk` (`INCASK_LOCAL_DIR`).
 
 use crate::errors::{AppError, AppResult};
 use serde::{Deserialize, Serialize};
@@ -25,6 +26,36 @@ pub fn projects_dir() -> PathBuf {
     data_dir().join("projects")
 }
 
+/// `%LOCALAPPDATA%\IncAsk` (override with INCASK_LOCAL_DIR for tests/portable use).
+/// Working copies and recovery snapshots live here, not in Roaming.
+pub fn local_data_dir() -> PathBuf {
+    if let Ok(p) = std::env::var("INCASK_LOCAL_DIR") {
+        let p = p.trim();
+        if !p.is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    dirs::data_local_dir().unwrap_or_else(|| PathBuf::from(".")).join("IncAsk")
+}
+
+/// `%LOCALAPPDATA%\IncAsk\work` — one sqlite working copy per open file.
+pub fn work_dir() -> PathBuf {
+    local_data_dir().join("work")
+}
+
+/// `%LOCALAPPDATA%\IncAsk\recovery` — snapshots of unsaved edits.
+pub fn recovery_dir() -> PathBuf {
+    local_data_dir().join("recovery")
+}
+
+/// `%APPDATA%\IncAsk\ui-state` — per-file screen state. Saving it does not dirty the document.
+pub fn ui_state_dir() -> PathBuf {
+    data_dir().join("ui-state")
+}
+
+/// How many files the start page remembers.
+pub const RECENT_LIMIT: usize = 20;
+
 pub fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> AppResult<Option<T>> {
     match std::fs::read(path) {
         Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
@@ -40,11 +71,43 @@ pub fn write_json<T: Serialize>(path: &Path, value: &T) -> AppResult<()> {
     }
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, serde_json::to_vec_pretty(value)?)?;
-    std::fs::rename(&tmp, path)?;
+    // Windows `rename` does not replace a file that already exists.
+    if path.exists() {
+        let bak = path.with_extension("json.bak");
+        let _ = std::fs::remove_file(&bak);
+        std::fs::rename(path, &bak)?;
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::rename(&bak, path);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        let _ = std::fs::remove_file(&bak);
+    } else if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     Ok(())
 }
 
+/// Process-wide lock so tests that point `INCASK_DATA_DIR` / `INCASK_LOCAL_DIR`
+/// at a temp folder cannot race and write the real app.json.
+#[cfg(test)]
+pub fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
 // ---------------------------------------------------------------- settings
+
+/// One row on the start page. `modified_at` is unix milliseconds.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RecentFile {
+    pub path: String,
+    pub name: String,
+    pub table_count: i64,
+    pub modified_at: i64,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
@@ -65,12 +128,22 @@ pub struct Settings {
     /// latest.json URL for in-app updates (empty = updates off; IT fills it in)
     pub update_url: String,
     pub auto_check_update: bool,
+    /// Kept so an older app.json still loads. The v2 shell does not show the project sidebar.
+    #[serde(default)]
     pub sidebar_collapsed: bool,
+    /// Kept so an older app.json still loads.
+    #[serde(default)]
     pub last_project_id: Option<String>,
     pub last_test_at: Option<i64>,
     pub last_test_ok: Option<bool>,
     /// the model the last connection test ran on
     pub last_test_model: Option<String>,
+    /// Model for the model-view and report-view chat. Missing or blank becomes `godev1` on load.
+    #[serde(default)]
+    pub chat_model: String,
+    /// Files the start page lists. The backend writes this; `save_settings` does not.
+    #[serde(default)]
+    pub recent_files: Vec<RecentFile>,
 }
 
 impl Default for Settings {
@@ -91,6 +164,8 @@ impl Default for Settings {
             last_test_at: None,
             last_test_ok: None,
             last_test_model: None,
+            chat_model: MODEL_IDS[0].into(),
+            recent_files: Vec::new(),
         }
     }
 }
@@ -139,7 +214,99 @@ impl Settings {
         if self.update_url.is_empty() {
             self.update_url = crate::updater::DEFAULT_UPDATE_URL.into();
         }
+        self.chat_model = self.chat_model.trim().chars().take(80).collect();
+        if self.chat_model.is_empty() {
+            self.chat_model = MODEL_IDS[0].into();
+        }
+        self.sanitize_recent();
         self
+    }
+
+    fn sanitize_recent(&mut self) {
+        use std::collections::HashSet;
+        let mut seen = HashSet::new();
+        let mut kept = Vec::new();
+        for mut file in std::mem::take(&mut self.recent_files) {
+            file.path = file.path.trim().to_string();
+            if file.path.is_empty() || !seen.insert(recent_key(&file.path)) {
+                continue;
+            }
+            file.name = file.name.trim().chars().take(120).collect();
+            if file.name.is_empty() {
+                file.name = std::path::Path::new(&file.path)
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| file.path.clone());
+            }
+            if file.table_count < 0 {
+                file.table_count = 0;
+            }
+            if file.modified_at < 0 {
+                file.modified_at = 0;
+            }
+            kept.push(file);
+            if kept.len() == RECENT_LIMIT {
+                break;
+            }
+        }
+        self.recent_files = kept;
+    }
+
+    /// Move `file` to the front of the recent list and write app.json.
+    pub fn remember_recent(&mut self, file: RecentFile) -> AppResult<()> {
+        let mut next = self.clone();
+        upsert_recent(&mut next.recent_files, file);
+        next.save()?;
+        *self = next;
+        Ok(())
+    }
+
+    /// Drop one path from the recent list and write app.json when it changed.
+    pub fn forget_recent(&mut self, path: &str) -> AppResult<()> {
+        let mut next = self.clone();
+        let key = recent_key(path);
+        let before = next.recent_files.len();
+        next.recent_files.retain(|r| recent_key(&r.path) != key);
+        if next.recent_files.len() != before {
+            next.save()?;
+            *self = next;
+        }
+        Ok(())
+    }
+}
+
+/// Insert `file` at the front, drop an older entry for the same path, and cap the list.
+pub fn upsert_recent(list: &mut Vec<RecentFile>, mut file: RecentFile) {
+    file.path = file.path.trim().to_string();
+    if file.path.is_empty() {
+        return;
+    }
+    file.name = file.name.trim().chars().take(120).collect();
+    if file.name.is_empty() {
+        file.name = std::path::Path::new(&file.path)
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "ไฟล์".into());
+    }
+    if file.table_count < 0 {
+        file.table_count = 0;
+    }
+    let key = recent_key(&file.path);
+    list.retain(|r| recent_key(&r.path) != key);
+    list.insert(0, file);
+    list.truncate(RECENT_LIMIT);
+}
+
+fn recent_key(path: &str) -> String {
+    let path = path.trim();
+    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+    #[cfg(windows)]
+    {
+        path.replace('/', "\\").to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_string()
     }
 }
 
@@ -228,7 +395,72 @@ mod tests {
         let p = dir.path().join("app.json");
         let s = Settings { user_name: "ทดสอบ".into(), concurrency: 16, ..Settings::default() };
         write_json(&p, &s).unwrap();
+        write_json(&p, &s).unwrap();
         let back: Settings = read_json(&p).unwrap().unwrap();
         assert_eq!(back, s);
+    }
+
+    #[test]
+    fn missing_v2_fields_default_on_load() {
+        let s: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!s.sidebar_collapsed);
+        assert!(s.last_project_id.is_none());
+        assert!(s.recent_files.is_empty());
+        assert!(s.chat_model.is_empty());
+        let s = s.sanitize();
+        assert_eq!(s.chat_model, "godev1");
+    }
+
+    #[test]
+    fn recent_list_caps_and_dedupes() {
+        let mut list = Vec::new();
+        for i in 0..25 {
+            upsert_recent(
+                &mut list,
+                RecentFile {
+                    path: format!(r"C:\files\{i}.incask"),
+                    name: String::new(),
+                    table_count: i as i64,
+                    modified_at: i,
+                },
+            );
+        }
+        upsert_recent(
+            &mut list,
+            RecentFile {
+                path: r"c:\files\0.incask".into(),
+                name: "zero".into(),
+                table_count: 3,
+                modified_at: 99,
+            },
+        );
+        assert_eq!(list.len(), RECENT_LIMIT);
+        assert_eq!(list[0].name, "zero");
+        assert_eq!(list.iter().filter(|r| recent_key(&r.path) == recent_key(r"C:\files\0.incask")).count(), 1);
+    }
+
+    #[test]
+    fn settings_json_is_camel_case() {
+        let json = serde_json::to_value(Settings::default()).unwrap();
+        assert!(json.get("chatModel").is_some());
+        assert!(json.get("recentFiles").is_some());
+        assert!(json.get("sidebarCollapsed").is_some());
+        assert!(json.get("chat_model").is_none());
+    }
+
+    #[test]
+    fn local_dirs_follow_the_override() {
+        let _lock = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let prev = std::env::var_os("INCASK_LOCAL_DIR");
+        std::env::set_var("INCASK_LOCAL_DIR", dir.path());
+        assert_eq!(work_dir(), dir.path().join("work"));
+        assert_eq!(recovery_dir(), dir.path().join("recovery"));
+        std::env::set_var("INCASK_LOCAL_DIR", "");
+        assert_ne!(local_data_dir(), PathBuf::from(""));
+        match prev {
+            Some(v) => std::env::set_var("INCASK_LOCAL_DIR", v),
+            None => std::env::remove_var("INCASK_LOCAL_DIR"),
+        }
     }
 }

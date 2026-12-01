@@ -27,18 +27,24 @@ pub struct AppState {
     pub pending_open: Mutex<Option<String>>,
     pub projects: Mutex<Registry>,
     pub status: Mutex<GatewayStatus>,
+    /// v2 open document (working copy)
+    pub document: Mutex<Option<crate::document::Session>>,
 }
 
 impl AppState {
     pub fn new() -> AppResult<Self> {
         std::fs::create_dir_all(config::data_dir())?;
         std::fs::create_dir_all(config::projects_dir())?;
+        std::fs::create_dir_all(config::work_dir())?;
+        std::fs::create_dir_all(config::recovery_dir())?;
+        std::fs::create_dir_all(config::ui_state_dir())?;
         Ok(Self {
             settings: Mutex::new(Settings::load()),
             jobs: Mutex::new(std::collections::HashMap::new()),
             pending_open: Mutex::new(incask_arg(std::env::args())),
             projects: Mutex::new(Registry::load(&config::projects_dir())?),
             status: Mutex::new(GatewayStatus { state: "unknown".into(), message: None, checked_at: 0 }),
+            document: Mutex::new(None),
         })
     }
 }
@@ -84,11 +90,18 @@ pub fn save_settings(state: S<'_>, settings: Settings) -> AppResult<Settings> {
 /// the connection-test bookkeeping. Choosing a model other than the one last tested clears the result.
 pub fn merge_settings(cur: &Settings, incoming: Settings) -> Settings {
     let keep = cur.last_test_model.as_deref() == Some(incoming.model.trim());
+    let chat_model = if incoming.chat_model.trim().is_empty() {
+        cur.chat_model.clone()
+    } else {
+        incoming.chat_model.clone()
+    };
     Settings {
         gateway_url: cur.gateway_url.clone(),
         last_test_at: if keep { cur.last_test_at } else { None },
         last_test_ok: if keep { cur.last_test_ok } else { None },
         last_test_model: if keep { cur.last_test_model.clone() } else { None },
+        recent_files: cur.recent_files.clone(),
+        chat_model,
         ..incoming
     }
     .sanitize()
@@ -707,15 +720,32 @@ fn project_meta(state: &AppState, project_id: &str) -> AppResult<(String, String
     Ok((p.name, p.color))
 }
 
+fn open_export_conn(state: &AppState, project_id: &str) -> AppResult<rusqlite::Connection> {
+    if let Some(session) = state.document.lock().as_ref() {
+        let conn = session.connect()?;
+        if crate::export::docsrc::is_v2(&conn) {
+            return Ok(conn);
+        }
+    }
+    open_project(state, project_id)
+}
+
 #[tauri::command]
 pub fn export_default_name(state: S<'_>, project_id: String, scope: Scope, ext: String) -> AppResult<String> {
+    if let Some(session) = state.document.lock().as_ref() {
+        let name = session.display_name.strip_suffix(".incask").unwrap_or(&session.display_name).to_string();
+        return Ok(export::default_file_name(&name, &scope, &ext));
+    }
     let (name, _) = project_meta(&state, &project_id)?;
     Ok(export::default_file_name(&name, &scope, &ext))
 }
 
 #[tauri::command]
 pub fn export_csv(state: S<'_>, project_id: String, scope: Scope, path: String) -> AppResult<usize> {
-    let conn = open_project(&state, &project_id)?;
+    let conn = open_export_conn(&state, &project_id)?;
+    if crate::export::docsrc::is_v2(&conn) {
+        return crate::export::docsrc::export_csv(&conn, &scope, std::path::Path::new(&path));
+    }
     // the source-file columns the user added to the results table
     let src_cols: Vec<String> = crate::db::get_pref(&conn, "results_columns")?
         .and_then(|v| serde_json::from_str::<serde_json::Value>(&v).ok())
@@ -832,14 +862,19 @@ pub async fn analyze_categories(app: AppHandle, project_id: String, scope: Scope
 /// Excel รายงานวิเคราะห์: rows = categories + Classification, columns = days, week and month totals.
 #[tauri::command]
 pub fn export_analysis(state: S<'_>, project_id: String, scope: Scope, path: String) -> AppResult<usize> {
-    export::analysis::export(&open_project(&state, &project_id)?, &scope, std::path::Path::new(&path))
+    export::analysis::export(&open_export_conn(&state, &project_id)?, &scope, std::path::Path::new(&path))
 }
 
 #[tauri::command]
 pub fn export_html(app: AppHandle, project_id: String, scope: Scope, path: String) -> AppResult<usize> {
     let state = app.state::<AppState>();
-    let (name, color) = project_meta(&state, &project_id)?;
-    let conn = open_project(&state, &project_id)?;
+    let conn = open_export_conn(&state, &project_id)?;
+    let (name, color) = if crate::export::docsrc::is_v2(&conn) {
+        let label = state.document.lock().as_ref().map(|s| s.display_name.clone()).unwrap_or_else(|| "IncAsk".into());
+        (label, "#217346".into())
+    } else {
+        project_meta(&state, &project_id)?
+    };
     export::html::export(&conn, &scope, (&name, &color), &report_template(&app)?, std::path::Path::new(&path))
 }
 
@@ -900,6 +935,436 @@ pub fn config_apply(state: S<'_>, path: String) -> AppResult<Vec<crate::config_b
     crate::config_backup::apply(&mut state.projects.lock(), &file)
 }
 
+// ------------------------------------------------------------------ v2 document / file session
+
+#[tauri::command]
+pub fn file_session(state: S<'_>) -> Option<crate::document::FileSessionDto> {
+    state.document.lock().as_ref().map(|s| s.dto())
+}
+
+#[tauri::command]
+pub fn file_new(state: S<'_>, path: Option<String>) -> AppResult<crate::document::FileSessionDto> {
+    let mut doc = state.document.lock();
+    if doc.is_some() {
+        return Err(AppError::new("session_open", "มีไฟล์เปิดอยู่แล้ว — ปิดไฟล์นี้ก่อน"));
+    }
+    let dto = match path.filter(|p| !p.trim().is_empty()) {
+        None => crate::document::session::new_document(&mut doc)?,
+        Some(raw) => {
+            let path = std::path::PathBuf::from(raw);
+            if path.exists() {
+                return Err(AppError::new("file_exists", "มีไฟล์นี้อยู่แล้ว"));
+            }
+            crate::document::session::new_document(&mut doc)?;
+            match crate::document::session::save_document_as(&mut doc, &path) {
+                Ok(dto) => dto,
+                Err(e) => {
+                    let _ = crate::document::session::close_internal(&mut doc, false);
+                    return Err(e);
+                }
+            }
+        }
+    };
+    *state.settings.lock() = Settings::load();
+    Ok(dto)
+}
+
+#[tauri::command]
+pub fn file_open(state: S<'_>, path: String) -> AppResult<crate::document::FileSessionDto> {
+    let mut doc = state.document.lock();
+    let dto = crate::document::session::open_document(&mut doc, std::path::Path::new(&path))?;
+    *state.settings.lock() = Settings::load();
+    Ok(dto)
+}
+
+#[tauri::command]
+pub fn file_save(state: S<'_>) -> AppResult<crate::document::FileSessionDto> {
+    let mut doc = state.document.lock();
+    let dto = crate::document::session::save_document(&mut doc)?;
+    *state.settings.lock() = Settings::load();
+    Ok(dto)
+}
+
+#[tauri::command]
+pub fn file_save_as(state: S<'_>, path: String) -> AppResult<crate::document::FileSessionDto> {
+    let mut doc = state.document.lock();
+    let dto = crate::document::session::save_document_as(&mut doc, std::path::Path::new(&path))?;
+    *state.settings.lock() = Settings::load();
+    Ok(dto)
+}
+
+#[tauri::command]
+pub fn file_close(state: S<'_>, save: bool) -> AppResult<()> {
+    let mut doc = state.document.lock();
+    crate::document::session::close_internal(&mut doc, save)?;
+    *state.settings.lock() = Settings::load();
+    Ok(())
+}
+
+#[tauri::command]
+pub fn file_mark_dirty(state: S<'_>) -> AppResult<crate::document::FileSessionDto> {
+    let mut doc = state.document.lock();
+    crate::document::session::mark_dirty(&mut doc)
+}
+
+#[tauri::command]
+pub fn list_recent_files(state: S<'_>) -> Vec<config::RecentFile> {
+    state.settings.lock().recent_files.clone()
+}
+
+#[tauri::command]
+pub fn remove_recent_file(state: S<'_>, path: String) -> AppResult<Vec<config::RecentFile>> {
+    let mut s = state.settings.lock();
+    s.recent_files.retain(|r| !r.path.replace('/', "\\").eq_ignore_ascii_case(&path.replace('/', "\\")));
+    s.save()?;
+    Ok(s.recent_files.clone())
+}
+
+#[tauri::command]
+pub fn list_recoverable(state: S<'_>) -> AppResult<Vec<crate::document::RecoverableDto>> {
+    let doc = state.document.lock();
+    let skip = doc.as_ref().map(crate::document::session::session_recovery_id);
+    crate::document::session::list_recoverable(skip.as_deref())
+}
+
+#[tauri::command]
+pub fn recover_file(state: S<'_>, id: String) -> AppResult<crate::document::FileSessionDto> {
+    let mut doc = state.document.lock();
+    crate::document::session::recover_file(&mut doc, &id)
+}
+
+#[tauri::command]
+pub fn discard_recovery(state: S<'_>, id: String) -> AppResult<()> {
+    let doc = state.document.lock();
+    if doc.as_ref().map(crate::document::session::session_recovery_id).as_deref() == Some(id.as_str()) {
+        return Err(AppError::new("in_use", "ไฟล์นี้กำลังเปิดอยู่"));
+    }
+    drop(doc);
+    crate::document::session::discard_recovery(&id)
+}
+
+#[tauri::command]
+pub fn get_ui_state(path: String) -> AppResult<Option<serde_json::Value>> {
+    crate::document::session::get_ui_state(std::path::Path::new(&path))
+}
+
+#[tauri::command]
+pub fn set_ui_state(path: String, state_json: serde_json::Value) -> AppResult<()> {
+    crate::document::session::set_ui_state(std::path::Path::new(&path), &state_json)
+}
+
+#[tauri::command]
+pub fn file_lock_heartbeat(state: S<'_>) -> AppResult<Option<crate::document::FileSessionDto>> {
+    let mut doc = state.document.lock();
+    crate::document::session::heartbeat(&mut doc)
+}
+
+// ------------------------------------------------------------------ v2 model (SPEC_v2 §2, §4.1)
+
+#[tauri::command]
+pub fn list_tables(state: S<'_>) -> AppResult<Vec<crate::document::model::DocTable>> {
+    let doc = state.document.lock();
+    crate::document::session::read_document(&doc, |conn| {
+        let mut tables = crate::document::model::list_tables(conn)?;
+        for table in &mut tables {
+            if let Ok(flags) = crate::document::analysis::flags(conn, table) {
+                table.pending_rows = flags.pending_rows;
+            }
+        }
+        Ok(tables)
+    })
+}
+
+#[tauri::command]
+pub fn describe_table(state: S<'_>, table_id: String) -> AppResult<crate::document::model::TableDescription> {
+    let doc = state.document.lock();
+    crate::document::session::read_document(&doc, |conn| crate::document::model::describe_table(conn, &table_id))
+}
+
+#[tauri::command]
+pub fn preview_table_file(state: S<'_>, path: String, sheet: Option<String>) -> AppResult<crate::document::model::TableFilePreview> {
+    let parsed = crate::ingest::load(std::path::Path::new(&path), sheet.as_deref())?;
+    let doc = state.document.lock();
+    crate::document::session::read_document(&doc, |conn| crate::document::model::preview_parsed(conn, &parsed))
+}
+
+#[tauri::command]
+pub fn import_table(state: S<'_>, spec: crate::document::model::ImportTableSpec) -> AppResult<crate::document::model::SavedBatch> {
+    let parsed = crate::ingest::load(std::path::Path::new(&spec.path), spec.sheet.as_deref())?;
+    let mut doc = state.document.lock();
+    let (batch, session) = crate::document::session::write_document(&mut doc, |conn| {
+        crate::document::model::import_parsed(conn, &spec, &parsed)
+    })?;
+    Ok(crate::document::model::SavedBatch { batch, session })
+}
+
+#[tauri::command]
+pub fn append_rows(
+    state: S<'_>,
+    table_id: String,
+    path: String,
+    sheet: Option<String>,
+) -> AppResult<crate::document::model::SavedBatch> {
+    let parsed = crate::ingest::load(std::path::Path::new(&path), sheet.as_deref())?;
+    let mut doc = state.document.lock();
+    let (batch, session) = crate::document::session::write_document(&mut doc, |conn| {
+        let batch = crate::document::model::append_parsed(conn, &table_id, &parsed)?;
+        crate::document::analysis::note_taxonomy_changed(conn, &table_id)?;
+        Ok(batch)
+    })?;
+    Ok(crate::document::model::SavedBatch { batch, session })
+}
+
+#[tauri::command]
+pub fn rename_table(state: S<'_>, table_id: String, name: String) -> AppResult<crate::document::model::SavedTable> {
+    let mut doc = state.document.lock();
+    let (table, session) = crate::document::session::write_document(&mut doc, |conn| {
+        crate::document::model::rename_table(conn, &table_id, &name)
+    })?;
+    Ok(crate::document::model::SavedTable { table, session })
+}
+
+#[tauri::command]
+pub fn delete_table(state: S<'_>, table_id: String) -> AppResult<crate::document::FileSessionDto> {
+    let mut doc = state.document.lock();
+    let (_, session) = crate::document::session::write_document(&mut doc, |conn| {
+        crate::document::model::delete_table(conn, &table_id)
+    })?;
+    Ok(session)
+}
+
+#[tauri::command]
+pub fn set_key_column(state: S<'_>, table_id: String, column: Option<String>) -> AppResult<crate::document::model::SavedTable> {
+    let mut doc = state.document.lock();
+    let (table, session) = crate::document::session::write_document(&mut doc, |conn| {
+        crate::document::model::set_key_column(conn, &table_id, column.as_deref())
+    })?;
+    Ok(crate::document::model::SavedTable { table, session })
+}
+
+#[tauri::command]
+pub fn set_table_box(
+    state: S<'_>,
+    table_id: String,
+    x: f64,
+    y: f64,
+    collapsed: bool,
+) -> AppResult<crate::document::model::SavedTable> {
+    let mut doc = state.document.lock();
+    let (table, session) = crate::document::session::write_document(&mut doc, |conn| {
+        crate::document::model::set_table_box(conn, &table_id, x, y, collapsed)
+    })?;
+    Ok(crate::document::model::SavedTable { table, session })
+}
+
+fn doc_read<T>(state: &AppState, f: impl FnOnce(&rusqlite::Connection) -> AppResult<T>) -> AppResult<T> {
+    let doc = state.document.lock();
+    crate::document::session::read_document(&doc, f)
+}
+
+fn doc_write<T>(state: &AppState, f: impl FnOnce(&rusqlite::Connection) -> AppResult<T>) -> AppResult<T> {
+    let mut doc = state.document.lock();
+    Ok(crate::document::session::write_document(&mut doc, f)?.0)
+}
+
+#[tauri::command]
+pub fn list_relationships(state: S<'_>) -> AppResult<Vec<crate::document::model::RelationshipDto>> {
+    doc_read(&state, crate::document::model::list_relationships)
+}
+
+#[tauri::command]
+pub fn create_relationship(
+    state: S<'_>,
+    from_table: String,
+    from_col: String,
+    to_table: String,
+    to_col: String,
+) -> AppResult<crate::document::model::SavedRelationship> {
+    let mut doc = state.document.lock();
+    let (relationship, session) = crate::document::session::write_document(&mut doc, |conn| {
+        crate::document::model::create_relationship(conn, &from_table, &from_col, &to_table, &to_col)
+    })?;
+    Ok(crate::document::model::SavedRelationship { relationship, session })
+}
+
+#[tauri::command]
+pub fn update_relationship(
+    state: S<'_>,
+    id: String,
+    cardinality: Option<String>,
+    active: Option<bool>,
+) -> AppResult<crate::document::model::SavedRelationship> {
+    let mut doc = state.document.lock();
+    let (relationship, session) = crate::document::session::write_document(&mut doc, |conn| {
+        crate::document::model::update_relationship(conn, &id, cardinality.as_deref(), active)
+    })?;
+    Ok(crate::document::model::SavedRelationship { relationship, session })
+}
+
+#[tauri::command]
+pub fn delete_relationship(state: S<'_>, id: String) -> AppResult<crate::document::FileSessionDto> {
+    let mut doc = state.document.lock();
+    let (_, session) = crate::document::session::write_document(&mut doc, |conn| {
+        crate::document::model::delete_relationship(conn, &id)
+    })?;
+    Ok(session)
+}
+
+#[tauri::command]
+pub fn list_doc_tables(state: S<'_>) -> AppResult<Vec<crate::document::tables::DocTableSummary>> {
+    doc_read(&state, crate::document::tables::list_doc_tables)
+}
+
+#[tauri::command]
+pub fn describe_doc_table(state: S<'_>, table_id: String) -> AppResult<crate::document::tables::DocTableDescribe> {
+    doc_read(&state, |c| crate::document::tables::describe_doc_table(c, &table_id))
+}
+
+#[tauri::command]
+pub fn import_doc_table(state: S<'_>, path: String, sheet: Option<String>) -> AppResult<crate::document::tables::DocTableImportResult> {
+    let sheet = sheet.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|s| s.to_string());
+    doc_write(&state, |c| crate::document::tables::import_doc_table(c, std::path::Path::new(&path), sheet.as_deref()))
+}
+
+#[tauri::command]
+pub fn query_doc_table(state: S<'_>, query: crate::document::tables::DocTableQuery) -> AppResult<crate::document::tables::DocTablePage> {
+    doc_read(&state, |c| crate::document::tables::query_doc_table(c, &query))
+}
+
+#[tauri::command]
+pub fn rename_doc_table(state: S<'_>, table_id: String, name: String) -> AppResult<crate::document::tables::DocTableSummary> {
+    doc_write(&state, |c| crate::document::tables::rename_doc_table(c, &table_id, &name))
+}
+
+#[tauri::command]
+pub fn delete_doc_table(state: S<'_>, table_id: String) -> AppResult<()> {
+    doc_write(&state, |c| crate::document::tables::delete_doc_table(c, &table_id))
+}
+
+#[tauri::command]
+pub fn set_doc_key_column(state: S<'_>, table_id: String, column: Option<String>) -> AppResult<crate::document::tables::DocTableSummary> {
+    doc_write(&state, |c| crate::document::tables::set_doc_key_column(c, &table_id, column.as_deref()))
+}
+
+#[tauri::command]
+pub fn move_doc_table(state: S<'_>, table_id: String, x: f64, y: f64, collapsed: bool) -> AppResult<crate::document::tables::DocTableSummary> {
+    doc_write(&state, |c| crate::document::tables::move_doc_table(c, &table_id, x, y, collapsed))
+}
+
+#[tauri::command]
+pub fn list_report_pages(state: S<'_>) -> AppResult<Vec<crate::document::report::ReportPage>> {
+    doc_read(&state, crate::document::report::list_pages)
+}
+
+#[tauri::command]
+pub fn create_report_page(state: S<'_>, name: String) -> AppResult<crate::document::report::ReportPage> {
+    doc_write(&state, |c| crate::document::report::create_page(c, &name))
+}
+
+#[tauri::command]
+pub fn list_visuals(state: S<'_>, page_id: String) -> AppResult<Vec<crate::document::report::ReportVisual>> {
+    doc_read(&state, |c| crate::document::report::list_visuals(c, &page_id))
+}
+
+#[tauri::command]
+pub fn create_visual(state: S<'_>, input: crate::document::report::ReportVisualInput) -> AppResult<crate::document::report::ReportVisual> {
+    doc_write(&state, |c| crate::document::report::create_visual(c, &input))
+}
+
+#[tauri::command]
+pub fn update_visual(state: S<'_>, id: String, patch: crate::document::report::ReportVisualPatch) -> AppResult<crate::document::report::ReportVisual> {
+    doc_write(&state, |c| crate::document::report::update_visual(c, &id, &patch))
+}
+
+#[tauri::command]
+pub fn delete_visual(state: S<'_>, id: String) -> AppResult<()> {
+    doc_write(&state, |c| crate::document::report::delete_visual(c, &id))
+}
+
+#[tauri::command]
+pub fn pivot_query_v2(state: S<'_>, query: crate::document::report::PivotQueryV2) -> AppResult<crate::document::report::PivotV2Result> {
+    doc_read(&state, |c| crate::document::report::pivot_query_v2(c, &query))
+}
+
+#[tauri::command]
+pub fn run_analysis(state: S<'_>, table_id: String, new_rows_only: bool) -> AppResult<crate::document::analysis::AnalysisRunProgress> {
+    let model = state.settings.lock().model.clone();
+    doc_write(&state, |c| crate::document::analysis::run_requested(c, &table_id, new_rows_only, &model))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatIn {
+    pub role: String,
+    #[serde(default)]
+    pub text: String,
+}
+
+#[tauri::command]
+pub fn model_chat(state: S<'_>, message: String, history: Option<Vec<ChatIn>>) -> AppResult<crate::document::agent::DocChatResult> {
+    let _ = history;
+    let model = state.settings.lock().chat_model.clone();
+    doc_write(&state, |c| crate::document::agent::chat_turn(c, "model", &message, &model))
+}
+
+#[tauri::command]
+pub fn report_chat(state: S<'_>, message: String, history: Option<Vec<ChatIn>>) -> AppResult<crate::document::agent::DocChatResult> {
+    let _ = history;
+    let model = state.settings.lock().chat_model.clone();
+    doc_write(&state, |c| crate::document::agent::chat_turn(c, "report", &message, &model))
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolResponse {
+    pub result: Option<serde_json::Value>,
+    pub confirm: Option<crate::document::agent::ChatConfirmCard>,
+}
+
+#[tauri::command]
+pub fn execute_doc_tool(state: S<'_>, scope: String, name: String, args: serde_json::Value, confirmed: bool) -> AppResult<ToolResponse> {
+    if crate::document::agent::is_costly(&name) && !confirmed {
+        let confirm = doc_read(&state, |c| crate::document::agent::confirm_card(c, &name, &args))?;
+        return Ok(ToolResponse { result: None, confirm: Some(confirm) });
+    }
+    let result = doc_write(&state, |c| match crate::document::agent::execute_tool(c, &scope, &name, &args, true)? {
+        crate::document::agent::ToolOutput::Done(v) => Ok(v),
+        crate::document::agent::ToolOutput::Confirm(_) => Err(AppError::new("need_confirm", "คำสั่งนี้ต้องยืนยันก่อน")),
+    })?;
+    Ok(ToolResponse { result: Some(result), confirm: None })
+}
+
+#[tauri::command]
+pub fn agent_tool_definitions(scope: String) -> AppResult<serde_json::Value> {
+    crate::document::agent::tool_definitions(&scope)
+}
+
+#[tauri::command]
+pub fn import_legacy_project(state: S<'_>, project_id: Option<String>, path: Option<String>, dest: String) -> AppResult<crate::document::migrate_v06::LegacyImportResult> {
+    let src = if let Some(id) = project_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let reg = state.projects.lock();
+        let p = reg.db_path(id)?;
+        if !p.is_file() {
+            return Err(AppError::new("not_found", "ไม่พบโปรเจกต์เก่า"));
+        }
+        p
+    } else if let Some(path) = path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        std::path::PathBuf::from(path)
+    } else {
+        return Err(AppError::new("bad_path", "ระบุโปรเจกต์เก่าหรือไฟล์ต้นทาง"));
+    };
+    let dest_path = std::path::PathBuf::from(&dest);
+    let version = env!("CARGO_PKG_VERSION");
+    let result = crate::document::migrate_v06::convert(&src, &dest_path, version)?;
+    if state.document.lock().is_none() {
+        let mut doc = state.document.lock();
+        if doc.is_none() {
+            let _ = crate::document::session::open_document(&mut doc, &dest_path)?;
+        }
+    }
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -939,5 +1404,34 @@ mod tests {
         let cur = Settings { model: "godev1".into(), last_test_at: Some(5), last_test_ok: Some(true), last_test_model: Some("gothink1".into()), ..Settings::default() };
         let s = merge_settings(&cur, Settings { model: "gothink1".into(), ..cur.clone() });
         assert_eq!((s.last_test_at, s.last_test_ok), (Some(5), Some(true)));
+    }
+
+    #[test]
+    fn save_settings_keeps_recent_files_and_blank_chat_model() {
+        let cur = Settings {
+            chat_model: "gothink1".into(),
+            recent_files: vec![config::RecentFile {
+                path: r"C:\work\a.incask".into(),
+                name: "a.incask".into(),
+                table_count: 2,
+                modified_at: 10,
+            }],
+            ..Settings::default()
+        };
+        let incoming = Settings {
+            chat_model: "  ".into(),
+            recent_files: Vec::new(),
+            theme: "dark".into(),
+            ..cur.clone()
+        };
+        let s = merge_settings(&cur, incoming);
+        assert_eq!(s.recent_files.len(), 1);
+        assert_eq!(s.recent_files[0].path, r"C:\work\a.incask");
+        assert_eq!(s.chat_model, "gothink1");
+        assert_eq!(s.theme, "dark");
+
+        let named = merge_settings(&s, Settings { chat_model: "godev2".into(), ..s.clone() });
+        assert_eq!(named.chat_model, "godev2");
+        assert_eq!(named.recent_files.len(), 1);
     }
 }

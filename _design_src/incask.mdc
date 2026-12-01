@@ -1,0 +1,21 @@
+---
+description: กติกาถาวรของโปรเจกต์ IncAsk (ใช้ทุกครั้ง)
+alwaysApply: true
+---
+
+# IncAsk — กติกาที่ต้องทำตามเสมอ
+
+- แอป Tauri v2 (Rust backend + React/TypeScript/Vite) สำหรับ Windows x64 ข้อความ UI เป็นภาษาไทย (`src/i18n/th.ts`)
+- สเปกหลักของงานรอบนี้คือ `SPEC_v2.md` (ต่อยอดจาก `SPEC.md` ของ v0.6.0) ภาพดีไซน์อยู่ที่ `design/v2/`
+  ถ้าสเปกขัดกับภาพ ยึดสเปกแล้วแจ้งผู้ใช้
+- **API key**: อยู่ใน Windows Credential Manager ผ่าน `keyring` เท่านั้น Rust เป็นคนแนบ ห้ามอยู่ใน frontend, ไฟล์, log, error, ไฟล์ `.incask`, clipboard, test หรือ README ทุก error/log ผ่าน `redact()`
+- frontend ห้ามเรียก HTTP ออกเอง ทุกการเรียก Gateway / อ่านเขียนไฟล์อยู่ใน Rust commands
+- `reqwest` ใช้ system proxy + Windows cert store (`rustls-tls-native-roots`) เหมือนเดิม
+- ส่งให้ LLM เฉพาะคอลัมน์ข้อความที่ผู้ใช้เลือก ใช้รหัสภายในแทนเลขทิกเก็ตจริง แชทสั่งงานเห็นแค่ schema + ตัวอย่าง ≤ 5 แถว
+- งานที่ใช้โทเคนต้องแสดงประมาณการและให้ผู้ใช้ยืนยันก่อนเสมอ
+- ทุกการแก้ข้อมูล/รายงาน (รวมที่ AI ทำผ่านแชท) ต้องเข้า undo stack เดียวกัน
+- ใช้ของเดิมก่อนเขียนใหม่: engine จัดหมวด, ตัวอ่าน CSV/Excel, ResultsTable, theme.css, components/ui.tsx
+- สไตล์: ใช้ CSS variables ใน `theme.css` ห้าม hardcode สี (ยกเว้นชุดสีธีม pivot/heatmap ที่สเปกระบุ) ปุ่มสูง ≥ 36px ไอคอน lucide stroke 1.8 ห้าม emoji ใช้ `<button>`/`<label>` จริง ปุ่มไอคอนมี `aria-label`
+- ทุกฟีเจอร์ใหม่ต้องมีข้อมูลใน mock mode (`npm run dev:mock`)
+- จบแต่ละขั้น: `npm run typecheck`, `cargo test`, `cargo clippy` ผ่าน แล้ว commit ข้อความ `v2 step N: ...` จากนั้นหยุดรายงาน ไม่ทำขั้นถัดไปเองจนกว่าจะถูกสั่ง
+- ตัดสินใจเรื่องที่สเปกไม่ได้บอก: เลือกทางที่ง่ายและสอดคล้องกับโค้ดเดิม แล้วจดใน `DECISIONS.md`

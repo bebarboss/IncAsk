@@ -3,6 +3,7 @@
 
 pub mod analysis;
 pub mod csv_export;
+pub mod docsrc;
 pub mod html;
 pub mod incask;
 

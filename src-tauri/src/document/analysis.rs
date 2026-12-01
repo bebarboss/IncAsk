@@ -1,0 +1,1064 @@
+//! Analysis tables on a v2 document (SPEC_v2 §4.2).
+//! `run_analysis` writes result rows with `_source` and reuses the classify cache-key idea
+//! (instruction + taxonomy version + model + normalized text). It does not call the Gateway.
+
+use super::model::{self, DocTable};
+use super::schema;
+use crate::classify::cache::normalize;
+use crate::errors::{AppError, AppResult};
+use crate::results::Row;
+use crate::taxonomy::Values;
+use rusqlite::{params, types::Value as SqlValue, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashSet};
+
+const SOURCE_COL: &str = "_source";
+const LOCAL_NOTE: &str = "local";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaxonomyDef {
+    #[serde(default, alias = "table")]
+    pub table: String,
+    #[serde(default, alias = "groupBySource", rename = "group_by_source")]
+    pub group_by_source: Option<String>,
+    #[serde(default, alias = "groupByTaxonomy", rename = "group_by_taxonomy")]
+    pub group_by_taxonomy: Option<String>,
+    #[serde(default)]
+    pub levels: Vec<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub examples: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtraAi {
+    pub name: String,
+    #[serde(default)]
+    pub instruction: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnalysisDef {
+    #[serde(alias = "sourceTable", rename = "source_table")]
+    pub source_table: String,
+    #[serde(default, alias = "textColumns", rename = "text_columns")]
+    pub text_columns: Vec<String>,
+    #[serde(default)]
+    pub taxonomy: Option<TaxonomyDef>,
+    #[serde(default, alias = "outputColumns", rename = "output_columns")]
+    pub output_columns: Vec<String>,
+    #[serde(default, alias = "carryColumns", rename = "carry_columns")]
+    pub carry_columns: Vec<String>,
+    #[serde(default, alias = "extraAiColumns", rename = "extra_ai_columns")]
+    pub extra_ai_columns: Vec<ExtraAi>,
+    #[serde(default = "default_low", alias = "lowConfidence", rename = "low_confidence")]
+    pub low_confidence: f64,
+}
+
+fn default_low() -> f64 {
+    0.7
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnalysisRunProgress {
+    pub run_id: String,
+    pub status: String,
+    pub done: i64,
+    pub total: i64,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AnalysisFlags {
+    pub pending_rows: i64,
+    pub taxonomy_stale: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct SeedRow {
+    pub src_row: i64,
+    pub values: BTreeMap<String, String>,
+    pub confidence: Option<f64>,
+    pub reason: String,
+    pub source: String,
+    pub ai_fields_json: Option<String>,
+}
+
+struct Stored {
+    table_id: String,
+    def: AnalysisDef,
+    instruction: String,
+    taxonomy_version: i64,
+}
+
+struct TaxHit {
+    levels: Vec<String>,
+    blob: String,
+    group: String,
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn clean_name(name: &str) -> AppResult<String> {
+    let n = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    if n.is_empty() {
+        return Err(AppError::new("bad_name", "ใส่ชื่อตารางก่อน"));
+    }
+    if n.chars().count() > 80 {
+        return Err(AppError::new("bad_name", "ชื่อตารางยาวได้ไม่เกิน 80 ตัวอักษร"));
+    }
+    Ok(n)
+}
+
+fn clip(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+
+pub fn cache_key(instruction: &str, taxonomy_version: i64, model: &str, text: &str) -> String {
+    let raw = format!("{instruction}\n{taxonomy_version}\n{model}\n{}", normalize(text));
+    hex::encode(Sha256::digest(raw.as_bytes()))
+}
+
+fn system_col(name: &str) -> bool {
+    matches!(
+        name,
+        "_row" | "_import_id" | "_src_row" | "_confidence" | "_reason" | "_source" | "_ai_fields_json" | "_updated_at"
+    )
+}
+
+fn parse_def(raw: &str) -> AppResult<AnalysisDef> {
+    let mut def: AnalysisDef = serde_json::from_str(raw)?;
+    if !(0.0..=1.0).contains(&def.low_confidence) || !def.low_confidence.is_finite() {
+        def.low_confidence = default_low();
+    }
+    def.text_columns.retain(|c| !c.trim().is_empty());
+    def.output_columns.retain(|c| !c.trim().is_empty() && !system_col(c));
+    def.carry_columns.retain(|c| !c.trim().is_empty() && !system_col(c));
+    Ok(def)
+}
+
+fn load_stored(conn: &Connection, table_id: &str) -> AppResult<Stored> {
+    let row: Option<(String, String, Option<i64>)> = conn
+        .query_row(
+            "SELECT def_json, instruction, taxonomy_version FROM analyses WHERE table_id = ?1",
+            [table_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((def_json, instruction, ver)) = row else {
+        return Err(AppError::new("not_analysis", "ตารางนี้ไม่ใช่ตาราง Analysis"));
+    };
+    Ok(Stored {
+        table_id: table_id.to_string(),
+        def: parse_def(&def_json)?,
+        instruction,
+        taxonomy_version: ver.unwrap_or(1),
+    })
+}
+
+fn user_columns(def: &AnalysisDef) -> Vec<String> {
+    let mut out = Vec::new();
+    for name in def.carry_columns.iter().chain(def.output_columns.iter()).chain(def.extra_ai_columns.iter().map(|e| &e.name)) {
+        let name = name.trim();
+        if name.is_empty() || system_col(name) || out.iter().any(|c| c == name) {
+            continue;
+        }
+        out.push(name.to_string());
+    }
+    if !out.iter().any(|c| c == SOURCE_COL) {
+        out.push(SOURCE_COL.to_string());
+    }
+    out
+}
+
+fn require_cols(table: &DocTable, names: &[String], what: &str) -> AppResult<()> {
+    for n in names {
+        if !table.columns.iter().any(|c| c.name == *n) {
+            return Err(AppError::new("no_column", format!("ไม่พบคอลัมน์ {n} ใน{what}")));
+        }
+    }
+    Ok(())
+}
+
+fn new_table_id(conn: &Connection) -> AppResult<String> {
+    for _ in 0..8 {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM tables WHERE id = ?1", [&id], |r| r.get(0))?;
+        if n == 0 {
+            return Ok(id);
+        }
+    }
+    Err(AppError::new("bad_id", "สร้างรหัสตารางไม่ได้"))
+}
+
+fn create_physical(conn: &Connection, id: &str, columns: &[String]) -> AppResult<()> {
+    let phys = model::quote_ident(&model::physical_name(id)?);
+    let mut sql = format!(
+        "CREATE TABLE {phys} (_row INTEGER PRIMARY KEY, _import_id TEXT, _src_row INTEGER, _confidence REAL, _reason TEXT, _source TEXT, _ai_fields_json TEXT, _updated_at TEXT"
+    );
+    for c in columns {
+        if system_col(c) {
+            continue;
+        }
+        sql.push_str(", ");
+        sql.push_str(&model::quote_ident(c));
+        sql.push_str(" TEXT");
+    }
+    sql.push(')');
+    conn.execute(&sql, [])?;
+    let idx = model::quote_ident(&format!("ix_{id}_src"));
+    conn.execute(&format!("CREATE INDEX {idx} ON {phys} (_src_row)"), [])?;
+    Ok(())
+}
+
+fn canonical_def(conn: &Connection, raw: &Value) -> AppResult<(AnalysisDef, String)> {
+    let def: AnalysisDef = serde_json::from_value(raw.clone())?;
+    let mut def = parse_def(&serde_json::to_string(&def)?)?;
+    let source = model::find_table(conn, &def.source_table)?;
+    if source.kind == "analysis" {
+        return Err(AppError::new("bad_source", "ตารางต้นทางต้องไม่ใช่ตาราง Analysis"));
+    }
+    def.source_table = source.id.clone();
+    if def.text_columns.is_empty() {
+        def.text_columns = source
+            .columns
+            .iter()
+            .filter(|c| c.col_type == "text" && c.name != source.key_column.as_deref().unwrap_or(""))
+            .take(2)
+            .map(|c| c.name.clone())
+            .collect();
+    }
+    require_cols(&source, &def.text_columns, "ตารางต้นทาง")?;
+    require_cols(&source, &def.carry_columns, "ตารางต้นทาง")?;
+    if let Some(tax) = def.taxonomy.as_mut() {
+        if !tax.table.trim().is_empty() {
+            let t = model::find_table(conn, &tax.table)?;
+            tax.table = t.id.clone();
+            if tax.levels.is_empty() {
+                tax.levels = t
+                    .columns
+                    .iter()
+                    .map(|c| c.name.clone())
+                    .filter(|n| !matches!(n.as_str(), "คำอธิบาย" | "ตัวอย่าง" | "เซอร์วิส" | "ต้นเหตุ" | SOURCE_COL))
+                    .collect();
+            }
+            require_cols(&t, &tax.levels, "ตารางหมวดหมู่")?;
+            if let Some(g) = tax.group_by_taxonomy.clone() {
+                require_cols(&t, &[g], "ตารางหมวดหมู่")?;
+            }
+            if let Some(g) = tax.group_by_source.clone() {
+                require_cols(&source, &[g], "ตารางต้นทาง")?;
+            }
+        }
+    }
+    if def.output_columns.is_empty() {
+        def.output_columns = def
+            .taxonomy
+            .as_ref()
+            .map(|t| t.levels.clone())
+            .filter(|l| !l.is_empty())
+            .unwrap_or_else(|| vec!["หมวด".into()]);
+    }
+    let instruction = raw
+        .get("instruction")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("จัดหมวดจากข้อความตามตารางอ้างอิง")
+        .to_string();
+    if instruction.chars().count() > 3000 {
+        return Err(AppError::new("bad_instruction", "คำสั่งยาวได้ไม่เกิน 3,000 ตัวอักษร"));
+    }
+    Ok((def, instruction))
+}
+
+/// Create an analysis table from `def_json` (object). `instruction` overrides `def.instruction`.
+pub fn create_analysis(conn: &Connection, def_json: &Value, instruction: Option<&str>, name: Option<&str>) -> AppResult<String> {
+    let mut body = def_json.clone();
+    if !body.is_object() {
+        return Err(AppError::new("bad_def", "คำจำกัดความ Analysis ต้องเป็นวัตถุ JSON"));
+    }
+    if let Some(text) = instruction.map(str::trim).filter(|s| !s.is_empty()) {
+        body["instruction"] = json!(text);
+    }
+    let (def, instruction) = canonical_def(conn, &body)?;
+    let source = model::find_table(conn, &def.source_table)?;
+    let base_name = name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("{} · จัดหมวด", source.name));
+    let table_name = clean_name(&clip(&base_name, 80))?;
+    let taken: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM tables WHERE name = ?1 COLLATE NOCASE",
+        [&table_name],
+        |r| r.get(0),
+    )?;
+    if taken > 0 {
+        return Err(AppError::new("name_taken", "มีตารางชื่อนี้อยู่แล้ว"));
+    }
+    let id = new_table_id(conn)?;
+    let cols = user_columns(&def);
+    create_physical(conn, &id, &cols)?;
+    let sort: i64 = conn.query_row("SELECT COALESCE(MAX(sort), -1) + 1 FROM tables", [], |r| r.get(0))?;
+    let (x, y) = (source.box_x + 320.0, source.box_y);
+    conn.execute(
+        "INSERT INTO tables(id, name, kind, key_column, header_signature, box_x, box_y, collapsed, sort)
+         VALUES (?1, ?2, 'analysis', NULL, NULL, ?3, ?4, 0, ?5)",
+        params![id, table_name, x, y, sort],
+    )?;
+    for (i, c) in cols.iter().enumerate() {
+        let ty = if c == SOURCE_COL { "text" } else { "text" };
+        conn.execute(
+            "INSERT INTO columns(table_id, name, display_name, type, date_format, sort) VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
+            params![id, c, c, ty, i as i64],
+        )?;
+    }
+    conn.execute(
+        "INSERT INTO analyses(table_id, def_json, instruction, model, last_run_at, taxonomy_version)
+         VALUES (?1, ?2, ?3, NULL, NULL, 1)",
+        params![id, serde_json::to_string(&def)?, instruction],
+    )?;
+    Ok(id)
+}
+
+pub fn update_analysis(conn: &Connection, table_id: &str, def_json: &Value, instruction: Option<&str>) -> AppResult<()> {
+    let cur = load_stored(conn, table_id)?;
+    let mut body = def_json.clone();
+    if !body.is_object() {
+        body = serde_json::to_value(&cur.def)?;
+    }
+    if let Some(text) = instruction.map(str::trim).filter(|s| !s.is_empty()) {
+        body["instruction"] = json!(text);
+    } else if body.get("instruction").is_none() {
+        body["instruction"] = json!(cur.instruction);
+    }
+    let (def, instruction) = canonical_def(conn, &body)?;
+    if def.source_table != cur.def.source_table {
+        let phys = model::quote_ident(&model::physical_name(table_id)?);
+        conn.execute(&format!("DELETE FROM {phys} WHERE COALESCE(_source, '') != 'human'"), [])?;
+    }
+    let existing = model::column_names(conn, table_id)?;
+    let phys = model::quote_ident(&model::physical_name(table_id)?);
+    let mut sort = existing.len() as i64;
+    for c in user_columns(&def) {
+        if existing.iter().any(|e| e == &c) {
+            continue;
+        }
+        if !system_col(&c) {
+            conn.execute(&format!("ALTER TABLE {phys} ADD COLUMN {} TEXT", model::quote_ident(&c)), [])?;
+        }
+        conn.execute(
+            "INSERT INTO columns(table_id, name, display_name, type, date_format, sort) VALUES (?1, ?2, ?2, 'text', NULL, ?3)",
+            params![table_id, c, sort],
+        )?;
+        sort += 1;
+    }
+    let ver = cur.taxonomy_version.saturating_add(1);
+    conn.execute(
+        "UPDATE analyses SET def_json = ?1, instruction = ?2, taxonomy_version = ?3 WHERE table_id = ?4",
+        params![serde_json::to_string(&def)?, instruction, ver, table_id],
+    )?;
+    Ok(())
+}
+
+pub fn note_taxonomy_changed(conn: &Connection, table_id: &str) -> AppResult<()> {
+    let name: String = conn
+        .query_row("SELECT name FROM tables WHERE id = ?1", [table_id], |r| r.get(0))
+        .optional()?
+        .unwrap_or_default();
+    let mut stmt = conn.prepare("SELECT table_id, def_json, taxonomy_version FROM analyses")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<i64>>(2)?.unwrap_or(1))))?;
+    let mut hit = Vec::new();
+    for row in rows {
+        let (id, def_json, ver) = row?;
+        let Ok(def) = parse_def(&def_json) else { continue };
+        let Some(tax) = def.taxonomy.as_ref() else { continue };
+        if tax.table == table_id || (!name.is_empty() && tax.table == name) {
+            hit.push((id, ver.saturating_add(1)));
+        }
+    }
+    for (id, ver) in hit {
+        conn.execute("UPDATE analyses SET taxonomy_version = ?1 WHERE table_id = ?2", params![ver, id])?;
+    }
+    Ok(())
+}
+
+pub fn is_referenced(conn: &Connection, table_id: &str) -> AppResult<bool> {
+    let name: String = conn
+        .query_row("SELECT name FROM tables WHERE id = ?1", [table_id], |r| r.get(0))
+        .optional()?
+        .unwrap_or_default();
+    let mut stmt = conn.prepare("SELECT table_id, def_json FROM analyses")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    for row in rows {
+        let (id, def_json) = row?;
+        if id == table_id {
+            continue;
+        }
+        let Ok(def) = parse_def(&def_json) else { continue };
+        if def.source_table == table_id || def.source_table == name {
+            return Ok(true);
+        }
+        if let Some(tax) = &def.taxonomy {
+            if tax.table == table_id || tax.table == name {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+pub fn flags(conn: &Connection, table: &DocTable) -> AppResult<AnalysisFlags> {
+    if table.kind != "analysis" {
+        return Ok(AnalysisFlags { pending_rows: 0, taxonomy_stale: false });
+    }
+    let stored = match load_stored(conn, &table.id) {
+        Ok(s) => s,
+        Err(_) => return Ok(AnalysisFlags { pending_rows: 0, taxonomy_stale: false }),
+    };
+    let pending = pending_new_rows(conn, &stored)?;
+    let ran = schema::get_meta(conn, &ran_key(&table.id))?.and_then(|s| s.parse::<i64>().ok());
+    let taxonomy_stale = ran.is_some_and(|v| v < stored.taxonomy_version);
+    Ok(AnalysisFlags { pending_rows: pending, taxonomy_stale })
+}
+
+fn ran_key(id: &str) -> String {
+    format!("analysis_ran_tax:{id}")
+}
+
+fn pending_new_rows(conn: &Connection, stored: &Stored) -> AppResult<i64> {
+    let source = model::physical_name(&stored.def.source_table)?;
+    let dest = model::physical_name(&stored.table_id)?;
+    let sql = format!(
+        "SELECT COUNT(*) FROM {} s WHERE NOT EXISTS (SELECT 1 FROM {} a WHERE a._src_row = s._row)",
+        model::quote_ident(&source),
+        model::quote_ident(&dest)
+    );
+    Ok(conn.query_row(&sql, [], |r| r.get(0))?)
+}
+
+pub fn default_def_for(conn: &Connection, source_id: &str) -> AppResult<Value> {
+    let source = model::find_table(conn, source_id)?;
+    let tables = model::list_tables(conn)?;
+    let tax = tables.iter().find(|t| t.kind == "reference");
+    let text_columns: Vec<String> = source
+        .columns
+        .iter()
+        .filter(|c| {
+            let n = c.name.to_lowercase();
+            ["ปัญหา", "รายละเอียด", "หัวข้อ", "อาการ", "description", "subject", "summary", "problem"]
+                .iter()
+                .any(|w| n.contains(w))
+        })
+        .map(|c| c.name.clone())
+        .collect();
+    let text_columns = if text_columns.is_empty() {
+        source.columns.iter().filter(|c| c.col_type == "text").take(2).map(|c| c.name.clone()).collect()
+    } else {
+        text_columns
+    };
+    let mut carry = Vec::new();
+    if let Some(k) = &source.key_column {
+        carry.push(k.clone());
+    }
+    for c in &source.columns {
+        if c.col_type == "date" || c.col_type == "datetime" || c.name == "เซอร์วิส" {
+            if !carry.contains(&c.name) {
+                carry.push(c.name.clone());
+            }
+        }
+    }
+    let taxonomy = tax.map(|t| {
+        let levels: Vec<String> = t
+            .columns
+            .iter()
+            .map(|c| c.name.clone())
+            .filter(|n| !matches!(n.as_str(), "คำอธิบาย" | "ตัวอย่าง" | "เซอร์วิส" | "ต้นเหตุ"))
+            .collect();
+        json!({
+            "table": t.id,
+            "group_by_source": source.columns.iter().any(|c| c.name == "เซอร์วิส").then_some("เซอร์วิส"),
+            "group_by_taxonomy": t.columns.iter().any(|c| c.name == "เซอร์วิส").then_some("เซอร์วิส"),
+            "levels": levels,
+            "description": "คำอธิบาย",
+            "examples": "ตัวอย่าง"
+        })
+    });
+    Ok(json!({
+        "source_table": source.id,
+        "text_columns": text_columns,
+        "taxonomy": taxonomy,
+        "output_columns": taxonomy.as_ref().and_then(|t| t.get("levels")).cloned().unwrap_or(json!(["หมวด"])),
+        "carry_columns": carry,
+        "low_confidence": 0.7,
+        "instruction": "จัดหมวดจากข้อความตามตารางอ้างอิง"
+    }))
+}
+
+/// Run one analysis, or when `table_id` is `t_incidents` / empty, run every analysis
+/// (creating a default one from the largest imported table when none exists).
+pub fn run_requested(conn: &Connection, table_id: &str, new_rows_only: bool, model: &str) -> AppResult<AnalysisRunProgress> {
+    let table_id = table_id.trim();
+    if table_id.is_empty() || table_id == "t_incidents" {
+        return run_default_target(conn, new_rows_only, model);
+    }
+    let table = model::find_table(conn, table_id)?;
+    if table.kind == "analysis" {
+        return run_one(conn, &table.id, new_rows_only, model);
+    }
+    let mut stmt = conn.prepare("SELECT table_id, def_json FROM analyses")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let mut ids = Vec::new();
+    for row in rows {
+        let (id, def_json) = row?;
+        if let Ok(def) = parse_def(&def_json) {
+            if def.source_table == table.id {
+                ids.push(id);
+            }
+        }
+    }
+    if ids.is_empty() {
+        let def = default_def_for(conn, &table.id)?;
+        let id = create_analysis(conn, &def, None, None)?;
+        return run_one(conn, &id, new_rows_only, model);
+    }
+    run_many(conn, &ids, new_rows_only, model)
+}
+
+fn run_default_target(conn: &Connection, new_rows_only: bool, model: &str) -> AppResult<AnalysisRunProgress> {
+    let ids: Vec<String> = {
+        let mut stmt = conn.prepare("SELECT table_id FROM analyses ORDER BY table_id")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    if !ids.is_empty() {
+        return run_many(conn, &ids, new_rows_only, model);
+    }
+    let tables = model::list_tables(conn)?;
+    let source = tables
+        .iter()
+        .filter(|t| t.kind != "analysis")
+        .max_by_key(|t| (t.kind == "imported", t.row_count))
+        .ok_or_else(|| AppError::new("no_table", "นำเข้าตารางก่อนจัดหมวด"))?;
+    let def = default_def_for(conn, &source.id)?;
+    let id = create_analysis(conn, &def, None, None)?;
+    run_one(conn, &id, new_rows_only, model)
+}
+
+fn run_many(conn: &Connection, ids: &[String], new_rows_only: bool, model: &str) -> AppResult<AnalysisRunProgress> {
+    let mut done = 0i64;
+    let mut total = 0i64;
+    let mut last = String::new();
+    for id in ids {
+        let p = run_one(conn, id, new_rows_only, model)?;
+        done += p.done;
+        total += p.total;
+        last = p.run_id;
+    }
+    Ok(AnalysisRunProgress {
+        run_id: last,
+        status: "done".into(),
+        done,
+        total,
+        message: Some(format!("จัดหมวดแล้ว {done} แถว")),
+    })
+}
+
+pub fn run_one(conn: &Connection, table_id: &str, new_rows_only: bool, model: &str) -> AppResult<AnalysisRunProgress> {
+    let stored = load_stored(conn, table_id)?;
+    let source = model::find_table(conn, &stored.def.source_table)?;
+    let model = if model.trim().is_empty() { LOCAL_NOTE } else { model.trim() };
+    let phys = model::quote_ident(&model::physical_name(table_id)?);
+    let src_phys = model::quote_ident(&model::physical_name(&source.id)?);
+    if !new_rows_only {
+        conn.execute(&format!("DELETE FROM {phys} WHERE COALESCE(_source, '') != 'human'"), [])?;
+    }
+    let mut skip: HashSet<i64> = HashSet::new();
+    {
+        let mut stmt = conn.prepare(&format!("SELECT _src_row, _source FROM {phys} WHERE _src_row IS NOT NULL"))?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<String>>(1)?)))?;
+        for row in rows {
+            let (src, source_flag) = row?;
+            let Some(src) = src else { continue };
+            let human = source_flag.as_deref() == Some("human");
+            if human || new_rows_only {
+                skip.insert(src);
+            }
+        }
+    }
+    let cols = user_columns(&stored.def);
+    let data_cols: Vec<String> = cols.into_iter().filter(|c| !system_col(c)).collect();
+    let needed = source_needed(&stored.def);
+    for n in &needed {
+        if !source.columns.iter().any(|c| c.name == *n) {
+            return Err(AppError::new("no_column", format!("ไม่พบคอลัมน์ {n} ในตารางต้นทาง")));
+        }
+    }
+    let select_list = needed.iter().map(|c| model::quote_ident(c)).collect::<Vec<_>>().join(", ");
+    let sql = if select_list.is_empty() {
+        format!("SELECT _row FROM {src_phys} ORDER BY _row")
+    } else {
+        format!("SELECT _row, {select_list} FROM {src_phys} ORDER BY _row")
+    };
+    let mut src_stmt = conn.prepare(&sql)?;
+    let mut raw_rows = Vec::new();
+    let mut q = src_stmt.query([])?;
+    while let Some(row) = q.next()? {
+        let src_row: i64 = row.get(0)?;
+        if skip.contains(&src_row) {
+            continue;
+        }
+        let mut cells = BTreeMap::new();
+        for (i, name) in needed.iter().enumerate() {
+            cells.insert(name.clone(), row.get::<_, Option<String>>(i + 1)?.unwrap_or_default());
+        }
+        raw_rows.push((src_row, cells));
+    }
+    drop(q);
+    drop(src_stmt);
+
+    let taxonomy = load_taxonomy(conn, stored.def.taxonomy.as_ref())?;
+    let run_id = uuid::Uuid::new_v4().simple().to_string();
+    let started = now_ms().to_string();
+    let total = raw_rows.len() as i64;
+    let mut done = 0i64;
+    let mut cached = 0i64;
+    let mut low = 0i64;
+    let mut placeholders = String::from("?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8");
+    let mut insert_sql = format!(
+        "INSERT INTO {phys} (_row, _import_id, _src_row, _confidence, _reason, _source, _ai_fields_json, _updated_at"
+    );
+    for (i, c) in data_cols.iter().enumerate() {
+        insert_sql.push_str(", ");
+        insert_sql.push_str(&model::quote_ident(c));
+        placeholders.push_str(&format!(", ?{}", i + 9));
+    }
+    insert_sql.push_str(") VALUES (");
+    insert_sql.push_str(&placeholders);
+    insert_sql.push(')');
+    let start_row: i64 = conn.query_row(&format!("SELECT COALESCE(MAX(_row), 0) FROM {phys}"), [], |r| r.get(0))?;
+    let mut next_row = start_row;
+    let stamp = now_ms().to_string();
+    let mut insert = conn.prepare(&insert_sql)?;
+    for (src_row, cells) in &raw_rows {
+        let text = text_of(&stored.def, cells);
+        let group = stored
+            .def
+            .taxonomy
+            .as_ref()
+            .and_then(|t| t.group_by_source.as_deref())
+            .map(|c| cells.get(c).cloned().unwrap_or_default())
+            .unwrap_or_default();
+        let key = cache_key(&stored.instruction, stored.taxonomy_version, model, &text);
+        let (fields, confidence, reason, source_flag) = if let Some(hit) = cache_get(conn, &key)? {
+            cached += 1;
+            (hit.0, hit.1, hit.2, "cache".to_string())
+        } else {
+            let (fields, confidence, reason) = classify_stub(&stored.def, &text, &group, &taxonomy);
+            cache_put(conn, &key, &fields, confidence, &reason)?;
+            (fields, confidence, reason, "ai".to_string())
+        };
+        if confidence < stored.def.low_confidence {
+            low += 1;
+        }
+        next_row = next_row.saturating_add(1);
+        let mut vals: Vec<SqlValue> = vec![
+            SqlValue::Integer(next_row),
+            SqlValue::Text(run_id.clone()),
+            SqlValue::Integer(*src_row),
+            SqlValue::Real(confidence),
+            SqlValue::Text(reason.clone()),
+            SqlValue::Text(source_flag),
+            SqlValue::Text(fields.to_string()),
+            SqlValue::Text(stamp.clone()),
+        ];
+        for c in &data_cols {
+            let v = if stored.def.output_columns.iter().any(|o| o == c) || stored.def.extra_ai_columns.iter().any(|e| &e.name == c) {
+                json_string(&fields, c).unwrap_or_else(|| cells.get(c).cloned().unwrap_or_default())
+            } else {
+                cells.get(c).cloned().unwrap_or_default()
+            };
+            vals.push(SqlValue::Text(v));
+        }
+        insert.execute(rusqlite::params_from_iter(vals.iter()))?;
+        done += 1;
+    }
+    drop(insert);
+    conn.execute(
+        "INSERT INTO runs(id, analysis_id, kind, started_at, finished_at, model, status, rows_total, rows_done, rows_cached, rows_low, rows_error, tokens_in, tokens_out, cost)
+         VALUES (?1, ?2, 'analysis', ?3, ?4, ?5, 'done', ?6, ?7, ?8, ?9, 0, 0, 0, 0)",
+        params![run_id, table_id, started, now_ms().to_string(), model, total, done, cached, low],
+    )?;
+    conn.execute(
+        "UPDATE analyses SET model = ?1, last_run_at = ?2 WHERE table_id = ?3",
+        params![model, now_ms().to_string(), table_id],
+    )?;
+    schema::set_meta(conn, &ran_key(table_id), &stored.taxonomy_version.to_string())?;
+    Ok(AnalysisRunProgress {
+        run_id,
+        status: "done".into(),
+        done,
+        total,
+        message: Some(format!("จัดหมวดแล้ว {done} แถว (แคช {cached})")),
+    })
+}
+
+fn source_needed(def: &AnalysisDef) -> Vec<String> {
+    let mut out = Vec::new();
+    for n in def
+        .text_columns
+        .iter()
+        .chain(def.carry_columns.iter())
+        .chain(def.taxonomy.as_ref().and_then(|t| t.group_by_source.as_ref()))
+    {
+        if !out.contains(n) {
+            out.push(n.clone());
+        }
+    }
+    out
+}
+
+fn text_of(def: &AnalysisDef, cells: &BTreeMap<String, String>) -> String {
+    def.text_columns.iter().filter_map(|c| cells.get(c)).cloned().collect::<Vec<_>>().join("\n")
+}
+
+fn load_taxonomy(conn: &Connection, tax: Option<&TaxonomyDef>) -> AppResult<Vec<TaxHit>> {
+    let Some(tax) = tax.filter(|t| !t.table.trim().is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let table = match model::find_table(conn, &tax.table) {
+        Ok(t) => t,
+        Err(_) => return Ok(Vec::new()),
+    };
+    let mut select = tax.levels.clone();
+    if let Some(d) = tax.description.as_ref().filter(|s| !s.is_empty()) {
+        if !select.contains(d) {
+            select.push(d.clone());
+        }
+    }
+    if let Some(e) = tax.examples.as_ref().filter(|s| !s.is_empty()) {
+        if !select.contains(e) {
+            select.push(e.clone());
+        }
+    }
+    if let Some(g) = tax.group_by_taxonomy.as_ref() {
+        if !select.contains(g) {
+            select.push(g.clone());
+        }
+    }
+    select.retain(|c| table.columns.iter().any(|col| col.name == *c));
+    if select.is_empty() {
+        return Ok(Vec::new());
+    }
+    let list = select.iter().map(|c| model::quote_ident(c)).collect::<Vec<_>>().join(", ");
+    let sql = format!("SELECT {list} FROM {}", model::quote_ident(&model::physical_name(&table.id)?));
+    let mut stmt = conn.prepare(&sql)?;
+    let mut q = stmt.query([])?;
+    let mut out = Vec::new();
+    while let Some(row) = q.next()? {
+        let mut levels = Vec::new();
+        let mut blob = String::new();
+        for (i, name) in select.iter().enumerate() {
+            let v = row.get::<_, Option<String>>(i)?.unwrap_or_default();
+            if tax.levels.iter().any(|l| l == name) {
+                levels.push(v.clone());
+            }
+            if tax.description.as_deref() == Some(name.as_str()) || tax.examples.as_deref() == Some(name.as_str()) || tax.levels.iter().any(|l| l == name) {
+                blob.push(' ');
+                blob.push_str(&v);
+            }
+        }
+        let group = tax
+            .group_by_taxonomy
+            .as_ref()
+            .and_then(|g| select.iter().position(|n| n == g))
+            .and_then(|i| row.get::<_, Option<String>>(i).ok().flatten())
+            .unwrap_or_default();
+        out.push(TaxHit { levels, blob, group });
+    }
+    Ok(out)
+}
+
+fn classify_stub(def: &AnalysisDef, text: &str, group: &str, taxonomy: &[TaxHit]) -> (Value, f64, String) {
+    let low = text.to_lowercase();
+    let mut best: Option<(usize, &TaxHit)> = None;
+    for hit in taxonomy {
+        if !group.is_empty() && !hit.group.is_empty() && hit.group != group {
+            continue;
+        }
+        let mut score = 0usize;
+        for level in &hit.levels {
+            let t = level.trim();
+            if t.chars().count() >= 2 && low.contains(&t.to_lowercase()) {
+                score += 3;
+            }
+        }
+        for w in hit.blob.split_whitespace() {
+            if w.chars().count() >= 3 && low.contains(&w.to_lowercase()) {
+                score += 1;
+            }
+        }
+        if score > 0 && best.as_ref().map(|(s, _)| score > *s).unwrap_or(true) {
+            best = Some((score, hit));
+        }
+    }
+    let (levels, confidence, reason) = if let Some((score, hit)) = best {
+        (hit.levels.clone(), if score >= 3 { 0.86 } else { 0.62 }, format!("จับคำในตารางหมวดหมู่ ({score})"))
+    } else if let Some(hit) = taxonomy.iter().find(|h| group.is_empty() || h.group == group || h.group.is_empty()) {
+        (hit.levels.clone(), 0.35, "ยังไม่พบคำที่ตรง ใช้หมวดแรกของกลุ่ม".to_string())
+    } else {
+        (Vec::new(), 0.2, "ไม่มีแถวหมวดหมู่ให้เทียบ".to_string())
+    };
+    let mut fields = serde_json::Map::new();
+    for (i, name) in def.output_columns.iter().enumerate() {
+        fields.insert(name.clone(), json!(levels.get(i).cloned().unwrap_or_default()));
+    }
+    for extra in &def.extra_ai_columns {
+        fields.insert(extra.name.clone(), json!(""));
+    }
+    (Value::Object(fields), confidence, reason)
+}
+
+fn json_string(v: &Value, key: &str) -> Option<String> {
+    v.get(key).and_then(|x| match x {
+        Value::String(s) => Some(s.clone()),
+        Value::Null => Some(String::new()),
+        other => Some(other.to_string()),
+    })
+}
+
+fn cache_get(conn: &Connection, key: &str) -> AppResult<Option<(Value, f64, String)>> {
+    let row = conn
+        .query_row(
+            "SELECT fields_json, confidence, reason FROM cache WHERE key = ?1",
+            [key],
+            |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<f64>>(1)?, r.get::<_, Option<String>>(2)?)),
+        )
+        .optional()?;
+    let Some((fields, confidence, reason)) = row else {
+        return Ok(None);
+    };
+    let fields = fields.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(json!({}));
+    Ok(Some((fields, confidence.unwrap_or(0.0), reason.unwrap_or_default())))
+}
+
+fn cache_put(conn: &Connection, key: &str, fields: &Value, confidence: f64, reason: &str) -> AppResult<()> {
+    conn.execute(
+        "INSERT INTO cache(key, fields_json, confidence, reason) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(key) DO UPDATE SET fields_json = excluded.fields_json, confidence = excluded.confidence, reason = excluded.reason",
+        params![key, fields.to_string(), confidence, reason],
+    )?;
+    Ok(())
+}
+
+pub fn seed_rows(conn: &Connection, table_id: &str, rows: &[SeedRow]) -> AppResult<usize> {
+    let stored = load_stored(conn, table_id)?;
+    let cols = user_columns(&stored.def);
+    let data_cols: Vec<String> = cols.into_iter().filter(|c| !system_col(c)).collect();
+    let phys = model::quote_ident(&model::physical_name(table_id)?);
+    let mut placeholders = String::from("?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8");
+    let mut sql = format!("INSERT INTO {phys} (_row, _import_id, _src_row, _confidence, _reason, _source, _ai_fields_json, _updated_at");
+    for (i, c) in data_cols.iter().enumerate() {
+        sql.push_str(", ");
+        sql.push_str(&model::quote_ident(c));
+        placeholders.push_str(&format!(", ?{}", i + 9));
+    }
+    sql.push_str(") VALUES (");
+    sql.push_str(&placeholders);
+    sql.push(')');
+    let mut next: i64 = conn.query_row(&format!("SELECT COALESCE(MAX(_row), 0) FROM {phys}"), [], |r| r.get(0))?;
+    let stamp = now_ms().to_string();
+    let mut stmt = conn.prepare(&sql)?;
+    for row in rows {
+        next = next.saturating_add(1);
+        let fields = Value::Object(row.values.iter().map(|(k, v)| (k.clone(), json!(v))).collect());
+        let mut vals: Vec<SqlValue> = vec![
+            SqlValue::Integer(next),
+            SqlValue::Text("legacy".into()),
+            SqlValue::Integer(row.src_row),
+            match row.confidence {
+                Some(c) => SqlValue::Real(c),
+                None => SqlValue::Null,
+            },
+            SqlValue::Text(row.reason.clone()),
+            SqlValue::Text(row.source.clone()),
+            SqlValue::Text(row.ai_fields_json.clone().unwrap_or_else(|| fields.to_string())),
+            SqlValue::Text(stamp.clone()),
+        ];
+        for c in &data_cols {
+            vals.push(SqlValue::Text(row.values.get(c).cloned().unwrap_or_default()));
+        }
+        stmt.execute(rusqlite::params_from_iter(vals.iter()))?;
+    }
+    Ok(rows.len())
+}
+
+pub fn estimate_rows(conn: &Connection, table_id: &str) -> AppResult<i64> {
+    if let Ok(stored) = load_stored(conn, table_id) {
+        return pending_new_rows(conn, &stored);
+    }
+    if let Ok(table) = model::find_table(conn, table_id) {
+        return Ok(table.row_count);
+    }
+    let tables = model::list_tables(conn)?;
+    Ok(tables.iter().filter(|t| t.kind != "analysis").map(|t| t.row_count).max().unwrap_or(0))
+}
+
+/// Flat ticket-shaped rows for the v0.6 exporters, read from analysis tables.
+pub fn rows_as_tickets(conn: &Connection, from: &str, to: &str, service: Option<&str>) -> AppResult<Vec<Row>> {
+    let mut stmt = conn.prepare("SELECT table_id FROM analyses ORDER BY table_id")?;
+    let ids: Vec<String> = stmt.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    let mut out = Vec::new();
+    for id in ids {
+        let Ok(stored) = load_stored(conn, &id) else { continue };
+        let table = model::find_table(conn, &id)?;
+        let phys = model::quote_ident(&model::physical_name(&id)?);
+        let names: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
+        if names.is_empty() {
+            continue;
+        }
+        let list = names.iter().map(|c| model::quote_ident(c)).collect::<Vec<_>>().join(", ");
+        let sql = format!("SELECT _row, _confidence, _reason, _source, _ai_fields_json, {list} FROM {phys} ORDER BY _row");
+        let mut q = conn.prepare(&sql)?;
+        let mut rows = q.query([])?;
+        while let Some(r) = rows.next()? {
+            let mut cells = BTreeMap::new();
+            for (i, name) in names.iter().enumerate() {
+                cells.insert(name.clone(), r.get::<_, Option<String>>(i + 5)?.unwrap_or_default());
+            }
+            let date = pick(&cells, &["วันที่", "date"]).unwrap_or_default();
+            let month = if date.len() >= 7 && date.as_bytes().get(4) == Some(&b'-') {
+                date[..7].to_string()
+            } else {
+                pick(&cells, &["เดือน", "month"]).unwrap_or_default()
+            };
+            if !month.is_empty() && !from.is_empty() && !to.is_empty() && (month.as_str() < from || month.as_str() > to) {
+                continue;
+            }
+            let svc = pick(&cells, &["เซอร์วิส", "service"]).unwrap_or_default();
+            if let Some(want) = service.filter(|s| !s.is_empty()) {
+                if svc != want {
+                    continue;
+                }
+            }
+            let src_row = r.get::<_, i64>(0)?;
+            let ticket = pick(&cells, &["เลขทิกเก็ต", "เลขอินซิเดนต์", "ticket"]).unwrap_or_else(|| src_row.to_string());
+            let problem = if stored.def.text_columns.is_empty() {
+                pick(&cells, &["ข้อความปัญหา", "ปัญหา", "รายละเอียด"]).unwrap_or_default()
+            } else {
+                stored.def.text_columns.iter().filter_map(|c| cells.get(c)).cloned().collect::<Vec<_>>().join("\n")
+            };
+            let mut fields = Values::new();
+            for c in &stored.def.output_columns {
+                fields.insert(c.clone(), cells.get(c).cloned().unwrap_or_default());
+            }
+            let mut source_row = serde_json::Map::new();
+            for c in &stored.def.carry_columns {
+                source_row.insert(c.clone(), json!(cells.get(c).cloned().unwrap_or_default()));
+            }
+            let ai: Option<Values> = r.get::<_, Option<String>>(4)?.and_then(|s| serde_json::from_str(&s).ok());
+            out.push(Row {
+                id: format!("{id}:{}", r.get::<_, i64>(0)?),
+                ticket_no: ticket,
+                date,
+                month,
+                service: if svc.is_empty() { table.name.clone() } else { svc },
+                problem_text: problem,
+                fields,
+                ai_fields: ai,
+                confidence: r.get(1)?,
+                reason: r.get(2)?,
+                source: r.get::<_, Option<String>>(3)?.unwrap_or_else(|| "pending".into()),
+                edited_by: None,
+                cause: None,
+                ai_cause: None,
+                source_row,
+                extra: BTreeMap::new(),
+                extra_edited: Vec::new(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn pick(cells: &BTreeMap<String, String>, names: &[&str]) -> Option<String> {
+    names.iter().find_map(|n| cells.get(*n).filter(|v| !v.is_empty()).cloned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::document::schema;
+    use crate::ingest::Parsed;
+
+    fn conn() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        schema::init(&c, "test").unwrap();
+        c
+    }
+
+    fn parsed(headers: &[&str], rows: &[&[&str]]) -> Parsed {
+        Parsed {
+            file_name: "t.csv".into(),
+            sheets: vec!["CSV".into()],
+            sheet: "CSV".into(),
+            headers: headers.iter().map(|s| (*s).to_string()).collect(),
+            rows: rows.iter().enumerate().map(|(i, r)| (i + 2, r.iter().map(|c| (*c).to_string()).collect())).collect(),
+        }
+    }
+
+    #[test]
+    fn cache_key_changes_when_instruction_changes() {
+        assert_ne!(cache_key("จัดแบบ ก", 1, "m", "เน็ตหลุด"), cache_key("จัดแบบ ข", 1, "m", "เน็ตหลุด"));
+        assert_ne!(cache_key("จัด", 1, "m", "เน็ตหลุด"), cache_key("จัด", 2, "m", "เน็ตหลุด"));
+    }
+
+    #[test]
+    fn new_rows_only_skips_human_and_existing() {
+        let c = conn();
+        let headers = ["เลข", "เรื่อง"];
+        let spec = model::ImportTableSpec {
+            path: "a.csv".into(),
+            sheet: None,
+            name: "ทิกเก็ต".into(),
+            kind: "imported".into(),
+            key_column: Some("เลข".into()),
+            columns: headers.iter().map(|h| model::ImportColumn { name: (*h).to_string(), col_type: "text".into(), date_format: None }).collect(),
+        };
+        let batch = model::import_parsed(&c, &spec, &parsed(&headers, &[&["A", "เน็ตหลุด"], &["B", "จอไม่ติด"]])).unwrap();
+        let def = json!({
+            "source_table": batch.table.id,
+            "text_columns": ["เรื่อง"],
+            "output_columns": ["หมวด"],
+            "carry_columns": ["เลข"],
+            "instruction": "จัด"
+        });
+        let id = create_analysis(&c, &def, None, Some("ผล")).unwrap();
+        let first = run_one(&c, &id, true, "m").unwrap();
+        assert_eq!(first.total, 2);
+        let phys = model::quote_ident(&model::physical_name(&id).unwrap());
+        c.execute(&format!("UPDATE {phys} SET _source = 'human', \"หมวด\" = 'คนแก้' WHERE _src_row = (SELECT _row FROM {} WHERE \"เลข\" = 'A')", model::quote_ident(&model::physical_name(&batch.table.id).unwrap())), []).unwrap();
+        let again = run_one(&c, &id, false, "m").unwrap();
+        assert_eq!(again.total, 1);
+        let human: String = c.query_row(&format!("SELECT \"หมวด\" FROM {phys} WHERE _source = 'human'"), [], |r| r.get(0)).unwrap();
+        assert_eq!(human, "คนแก้");
+        let more = parsed(&headers, &[&["A", "ซ้ำ"], &["C", "ใหม่"]]);
+        model::append_parsed(&c, &batch.table.id, &more).unwrap();
+        let third = run_one(&c, &id, true, "m").unwrap();
+        assert_eq!(third.total, 1);
+        let n: i64 = c.query_row(&format!("SELECT COUNT(*) FROM {phys}"), [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 3);
+        let kept: String = c.query_row(&format!("SELECT \"หมวด\" FROM {phys} WHERE _source = 'human'"), [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, "คนแก้");
+    }
+}

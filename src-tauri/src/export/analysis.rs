@@ -127,6 +127,9 @@ fn formats() -> Formats {
 
 /// Write the workbook; returns the number of tickets counted.
 pub fn export(conn: &Connection, scope: &Scope, path: &Path) -> AppResult<usize> {
+    if super::docsrc::is_v2(conn) {
+        return super::docsrc::export_xlsx(conn, scope, path);
+    }
     let services: Vec<Service> = taxonomy::list_services(conn)?
         .into_iter()
         .filter(|s| scope.service.as_deref().map_or(true, |x| x.is_empty() || x == s.name))
