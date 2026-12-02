@@ -3,17 +3,24 @@ import { useEffect, useRef, useState } from "react";
 import { ChevronDown, Redo2, Undo2 } from "lucide-react";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { KeyUsageChip } from "./KeyUsageChip";
+import { docUndo } from "./UndoStack";
 import { th } from "../i18n/th";
 import { useApp } from "../state";
 import { api, errMsg } from "../lib/api";
 
 export function AppTopBar() {
   const app = useApp();
-  const { session } = app;
+  const { session, page } = app;
+  const onStart = page.name === "start";
   const [menuOpen, setMenuOpen] = useState(false);
   const [recent, setRecent] = useState<{ path: string; name: string }[]>([]);
   const [err, setErr] = useState<string | null>(null);
+  const [undoTick, setUndoTick] = useState(0);
   const menuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => docUndo.subscribe(() => setUndoTick((n) => n + 1)), []);
+  useEffect(() => { docUndo.clear(); }, [session?.path]);
+  void undoTick;
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -106,7 +113,7 @@ export function AppTopBar() {
   return (
     <header className="app-topbar" aria-label="แถบบน">
       <div className="topbar-left">
-        <span className="logo-mark" aria-hidden="true">I</span>
+        {!onStart && <span className="logo-mark" aria-hidden="true">I</span>}
         <div className="file-menu" ref={menuRef}>
           <button
             className="file-menu-btn"
@@ -170,8 +177,24 @@ export function AppTopBar() {
         )}
       </div>
       <div className="topbar-right">
-        <button className="icon-btn" aria-label={th.undo} disabled title="ยังไม่พร้อมในขั้นนี้"><Undo2 size={18} strokeWidth={1.8} /></button>
-        <button className="icon-btn" aria-label={th.redo} disabled title="ยังไม่พร้อมในขั้นนี้"><Redo2 size={18} strokeWidth={1.8} /></button>
+        <button
+          className="icon-btn"
+          aria-label={th.undo}
+          disabled={!session || !docUndo.canUndo}
+          title={docUndo.canUndo ? `${th.undo}: ${docUndo.undoLabel}` : th.undo}
+          onClick={() => { void docUndo.undo().catch((e) => setErr(errMsg(e))); }}
+        >
+          <Undo2 size={18} strokeWidth={1.8} />
+        </button>
+        <button
+          className="icon-btn"
+          aria-label={th.redo}
+          disabled={!session || !docUndo.canRedo}
+          title={docUndo.canRedo ? `${th.redo}: ${docUndo.redoLabel}` : th.redo}
+          onClick={() => { void docUndo.redo().catch((e) => setErr(errMsg(e))); }}
+        >
+          <Redo2 size={18} strokeWidth={1.8} />
+        </button>
         <KeyUsageChip />
       </div>
       {err && <div className="topbar-error" role="alert">{err}</div>}

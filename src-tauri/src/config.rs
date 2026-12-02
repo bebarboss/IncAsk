@@ -379,7 +379,7 @@ mod tests {
         assert_eq!(s.batch_size, 25);
         assert_eq!(s.gateway_url, DEFAULT_GATEWAY_URL);
         assert_eq!(s.model, "godev1");
-        assert_eq!(s.update_url, "");
+        assert_eq!(s.update_url, crate::updater::DEFAULT_UPDATE_URL);
     }
 
     #[test]

@@ -60,6 +60,8 @@ pub struct ReportVisualInput {
 pub struct ReportVisualPatch {
     #[serde(default)]
     pub title: Option<String>,
+    #[serde(default, rename = "type")]
+    pub visual_type: Option<String>,
     #[serde(default)]
     pub x: Option<f64>,
     #[serde(default)]
@@ -301,15 +303,24 @@ pub fn create_visual(conn: &Connection, input: &ReportVisualInput) -> AppResult<
 pub fn update_visual(conn: &Connection, id: &str, patch: &ReportVisualPatch) -> AppResult<ReportVisual> {
     let cur = require_visual(conn, id)?;
     let title = patch.title.clone().unwrap_or(cur.title);
+    let visual_type = if let Some(t) = patch.visual_type.as_deref() {
+        check_type(t)?;
+        t.to_string()
+    } else {
+        cur.visual_type
+    };
     let x = finite(patch.x.unwrap_or(cur.x), "bad_box")?;
     let y = finite(patch.y.unwrap_or(cur.y), "bad_box")?;
     let w = finite(patch.w.unwrap_or(cur.w), "bad_box")?;
     let h = finite(patch.h.unwrap_or(cur.h), "bad_box")?;
+    if w <= 0.0 || h <= 0.0 {
+        return Err(AppError::new("bad_box", "ขนาดวิชวลต้องมากกว่า 0"));
+    }
     let fields = patch.fields_json.clone().unwrap_or(cur.fields_json);
     let format = patch.format_json.clone().unwrap_or(cur.format_json);
     conn.execute(
-        "UPDATE visuals SET title = ?1, x = ?2, y = ?3, w = ?4, h = ?5, fields_json = ?6, format_json = ?7 WHERE id = ?8",
-        rusqlite::params![title, x, y, w, h, fields.to_string(), format.to_string(), id],
+        "UPDATE visuals SET title = ?1, type = ?2, x = ?3, y = ?4, w = ?5, h = ?6, fields_json = ?7, format_json = ?8 WHERE id = ?9",
+        rusqlite::params![title, visual_type, x, y, w, h, fields.to_string(), format.to_string(), id],
     )?;
     require_visual(conn, id)
 }
