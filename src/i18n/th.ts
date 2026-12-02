@@ -236,5 +236,11 @@ export const th = {
   chatCollapse: "ย่อแชท",
   chatConfirmRun: "ยืนยันรัน",
   chatNoReply: "ไม่มีข้อความตอบกลับ",
-  chatAnalysisDone: "รันวิเคราะห์เสร็จแล้ว (mock)",
+  chatAnalysisDone: "จัดหมวดเสร็จแล้ว",
+  analysisRunProgress: (done: number, total: number) =>
+    `กำลังจัดหมวดด้วย AI ${done.toLocaleString("th-TH")} / ${total.toLocaleString("th-TH")} แถว`,
+  analysisRunStopping: "กำลังหยุด… รอคำตอบที่ส่งไปแล้วให้ครบ",
+  analysisRunCancel: "ยกเลิก",
+  analysisRunBusy: "กำลังจัดหมวดอยู่ รอให้งานเดิมจบก่อน",
+  analysisRunSaved: "บันทึกลงไฟล์แล้ว",
 } as const;

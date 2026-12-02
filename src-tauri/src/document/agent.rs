@@ -198,8 +198,10 @@ pub fn execute_tool(conn: &Connection, scope: &str, name: &str, args: &Value, co
         "run_analysis" => {
             let id = arg_str(args, "table", "table_id");
             let new_only = arg(args, "newRowsOnly", "new_rows_only").and_then(|v| v.as_bool()).unwrap_or(true);
-            let progress = analysis::run_requested(conn, id, new_only, "")?;
-            serde_json::to_value(progress)?
+            // The run itself calls the Gateway and must not hold the document lock, so the chat
+            // hands it to the screen, which starts the `run_analysis` command (with progress).
+            let table = if id.trim().is_empty() { "t_incidents" } else { id };
+            json!({"startRun": {"table": table, "newRowsOnly": new_only}, "message": "เริ่มจัดหมวดแล้ว ดูความคืบหน้าที่แถบด้านล่าง"})
         }
         "rename_table" => {
             let table = tables::rename_doc_table(conn, arg_str(args, "table", "table_id"), arg_str(args, "name", "name"))?;

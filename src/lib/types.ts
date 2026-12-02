@@ -844,8 +844,14 @@ export interface DocChatResult {
 
 export interface AnalysisRunProgress {
   runId: string;
-  status: "running" | "done" | "failed";
+  status: "running" | "done" | "failed" | "cancelled";
   done: number;
   total: number;
   message?: string | null;
+}
+
+/** `run_analysis` result: progress + whether the file was saved automatically afterwards */
+export interface AnalysisRunOutcome extends AnalysisRunProgress {
+  saved: boolean;
+  session: FileSession | null;
 }

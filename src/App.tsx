@@ -12,6 +12,7 @@ import { ErrorState, Logo, Modal, SkeletonList } from "./components/ui";
 import SetupPage from "./pages/Setup";
 import StartPage from "./pages/StartPage";
 import ModelView from "./pages/ModelView";
+import { AnalysisRunBar } from "./components/AnalysisRun";
 import DataView from "./pages/DataView";
 import ReportView from "./pages/ReportView";
 import AppSettingsPage from "./pages/AppSettings";
@@ -78,6 +79,7 @@ export default function App() {
           )}
           {page.name === "document" && session && page.view === "data" && <DataView />}
           {page.name === "document" && session && page.view === "model" && <ModelView />}
+          {session && !app.fullscreen && <AnalysisRunBar />}
         </main>
       </div>
       {settingsOpen && (

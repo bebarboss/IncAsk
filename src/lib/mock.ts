@@ -38,6 +38,8 @@ import { pivotRowsLocal } from "./reportPivot";
 import type { SavedView } from "./types";
 import { DEFAULT_GATEWAY_URL, MODEL_IDS, PROJECT_COLORS, SERVICE_COLORS } from "./gateway";
 
+let mockAnalysisCancel = false;
+
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** C01, C02 … in table order, like taxonomy.rs */
 function recode(rows: TaxonomyRow[]): TaxonomyRow[] {
@@ -1461,36 +1463,23 @@ export function createMockBackend(): Backend {
       }
       return { parts, tokensIn: 310, tokensOut: 120 };
     },
-    runAnalysis: async (tableId, newRowsOnly) => {
+    runAnalysis: async (_tableId, newRowsOnly) => {
       await wait(100);
       const total = newRowsOnly ? 48 : 128;
       const runId = `run-${Date.now().toString(36)}`;
+      mockAnalysisCancel = false;
       let done = 0;
-      const tick = () => {
+      const tick = (): AnalysisRunProgress => {
         done = Math.min(total, done + Math.ceil(total / 8));
+        const finished = done >= total || mockAnalysisCancel;
         const prog: AnalysisRunProgress = {
           runId,
-          status: done >= total ? "done" : "running",
+          status: mockAnalysisCancel ? "cancelled" : finished ? "done" : "running",
           done,
           total,
-          message: done >= total ? "เสร็จแล้ว" : "กำลังจัดหมวด…",
+          message: finished ? `จัดหมวดแล้ว ${done} แถว (แคช 0) (mock)` : null,
         };
-        emit("classify://progress", {
-          runId,
-          projectId: "doc",
-          fileName: tableId,
-          patternName: "analysis",
-          status: done >= total ? "done" : "running",
-          total,
-          done,
-          ai: done,
-          cached: 0,
-          low: 0,
-          error: 0,
-          etaSec: done >= total ? 0 : Math.ceil((total - done) / 12),
-          concurrency: 8,
-          recent: [],
-        } as ClassifyProgress);
+        emit("analysis://progress", prog);
         return prog;
       };
       let prog = tick();
@@ -1498,7 +1487,10 @@ export function createMockBackend(): Backend {
         await wait(120);
         prog = tick();
       }
-      return clone(prog);
+      return { ...clone(prog), saved: false, session: null };
+    },
+    cancelAnalysis: async () => {
+      mockAnalysisCancel = true;
     },
     importLegacyProject: async (opts) => {
       await wait(200);

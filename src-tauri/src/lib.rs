@@ -168,6 +168,7 @@ pub fn run() {
             commands::delete_visual,
             commands::pivot_query_v2,
             commands::run_analysis,
+            commands::cancel_analysis,
             commands::model_chat,
             commands::report_chat,
             commands::execute_doc_tool,

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type Pointer
 import { createPortal } from "react-dom";
 import { ChevronDown, ChevronUp, ChevronsDown, Import, Maximize2, Minus, Plus, Sparkles } from "lucide-react";
 import { AgentChat } from "../components/AgentChat";
+import { ANALYSIS_DONE_EVENT, useAnalysisRun } from "../components/AnalysisRun";
 import { ConfirmDialog, Modal } from "../components/ui";
 import { docUndo } from "../components/UndoStack";
 import { th } from "../i18n/th";
@@ -142,6 +143,7 @@ function measureWorldGeom(world: HTMLElement, zoom: number): Geom {
 
 export default function ModelView() {
   const app = useApp();
+  const startRun = useAnalysisRun();
   const readOnly = !!app.session?.readOnly;
   const [tables, setTables] = useState<ModelTable[]>([]);
   const [rels, setRels] = useState<ModelRelationship[]>([]);
@@ -239,6 +241,15 @@ export default function ModelView() {
     return () => { alive = false; };
     // reload when file or table count changes — not on every dirty tick (avoids wipe during drag/import)
   }, [app.session?.path, app.session?.tableCount]);
+
+  // a run (button, chat, or another view) changed row counts / "มีข้อมูลใหม่" badges
+  useEffect(() => {
+    const onDone = () => {
+      void api.listTables().then(setTables).catch(() => undefined);
+    };
+    window.addEventListener(ANALYSIS_DONE_EVENT, onDone);
+    return () => window.removeEventListener(ANALYSIS_DONE_EVENT, onDone);
+  }, []);
 
   useEffect(() => {
     const gen = ++viewGen.current;
@@ -745,15 +756,7 @@ export default function ModelView() {
 
   const runPendingAnalysis = async (table: ModelTable) => {
     if (readOnly) return;
-    try {
-      await api.runAnalysis(table.id, true);
-      app.toast(th.chatAnalysisDone);
-      const [t] = await Promise.all([api.listTables()]);
-      setTables(t);
-      void app.markDirty();
-    } catch (e) {
-      app.toast(errMsg(e));
-    }
+    await startRun(table.id, true);
   };
 
   return (

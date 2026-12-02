@@ -1286,10 +1286,169 @@ pub fn pivot_query_v2(state: S<'_>, query: crate::document::report::PivotQueryV2
     doc_read(&state, |c| crate::document::report::pivot_query_v2(c, &query))
 }
 
+static ANALYSIS_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static ANALYSIS_CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+struct RunningGuard;
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        ANALYSIS_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Write to the open document only if it is still the one the run started on.
+fn doc_write_on<T>(state: &AppState, work: &std::path::Path, f: impl FnOnce(&rusqlite::Connection) -> AppResult<T>) -> AppResult<T> {
+    let mut doc = state.document.lock();
+    if doc.as_ref().map(|s| s.work_path.as_path()) != Some(work) {
+        return Err(AppError::new("session_changed", "ไฟล์ถูกปิดหรือเปลี่ยนระหว่างจัดหมวด งานหยุดแล้ว"));
+    }
+    Ok(crate::document::session::write_document(&mut doc, f)?.0)
+}
+
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnalysisRunOutcome {
+    #[serde(flatten)]
+    pub progress: crate::document::analysis::AnalysisRunProgress,
+    /// the file was saved automatically after the run (it had no other unsaved edits)
+    pub saved: bool,
+    pub session: Option<crate::document::FileSessionDto>,
+}
+
+/// Classify an analysis table (SPEC_v2 §4.2). With a Gateway key: real model, batches of one
+/// group, `concurrency` in flight, each batch committed to the working copy as it arrives, progress
+/// on `analysis://progress`. The document lock is never held while waiting for the Gateway.
+/// Without a key: the local matcher. Paid results are written to the real file at the end when the
+/// file had no other unsaved edits; otherwise the file stays "ยังไม่ได้บันทึก".
 #[tauri::command]
-pub fn run_analysis(state: S<'_>, table_id: String, new_rows_only: bool) -> AppResult<crate::document::analysis::AnalysisRunProgress> {
-    let model = state.settings.lock().model.clone();
-    doc_write(&state, |c| crate::document::analysis::run_requested(c, &table_id, new_rows_only, &model))
+pub async fn run_analysis(app: AppHandle, table_id: String, new_rows_only: bool) -> AppResult<AnalysisRunOutcome> {
+    use crate::document::analysis as an;
+    use std::sync::atomic::Ordering;
+    let state = app.state::<AppState>();
+    let key = crate::secrets::get_key()?.filter(|k| !k.trim().is_empty());
+    let Some(key) = key else {
+        let progress = doc_write(&state, |c| an::run_requested(c, &table_id, new_rows_only, ""))?;
+        let session = state.document.lock().as_ref().map(|s| s.dto());
+        return Ok(AnalysisRunOutcome { progress, saved: false, session });
+    };
+    if ANALYSIS_RUNNING.swap(true, Ordering::SeqCst) {
+        return Err(AppError::new("busy", "กำลังจัดหมวดอยู่ รอให้งานเดิมจบก่อน"));
+    }
+    let _guard = RunningGuard;
+    ANALYSIS_CANCEL.store(false, Ordering::SeqCst);
+    let (model, url, batch_size, concurrency) = {
+        let s = state.settings.lock();
+        (s.model.clone(), s.chat_url(), s.batch_size.max(1) as usize, s.concurrency.clamp(1, 16) as usize)
+    };
+    let (work, was_dirty, has_path) = {
+        let doc = state.document.lock();
+        let s = doc.as_ref().ok_or_else(|| AppError::new("no_session", "ยังไม่ได้เปิดไฟล์"))?;
+        (s.work_path.clone(), s.dirty, s.path.is_some())
+    };
+    let ids = doc_write_on(&state, &work, |c| an::requested_ids(c, &table_id))?;
+    let llm = crate::classify::gateway_llm(url, key, model.clone());
+    let base = std::time::Duration::from_secs(2);
+    let mut sum = an::AnalysisRunProgress { run_id: String::new(), status: "done".into(), done: 0, total: 0, message: None };
+    let mut messages: Vec<String> = Vec::new();
+    let emit = |p: &an::AnalysisRunProgress| {
+        let _ = app.emit("analysis://progress", p.clone());
+    };
+    'tables: for id in &ids {
+        let (plan, ctx, todo, mut stats) = doc_write_on(&state, &work, |c| {
+            let plan = an::prepare_run(c, id, new_rows_only, &model)?;
+            let (hits, todo) = an::cached_results(c, &plan, true)?;
+            let ctx = an::llm_context(c, &plan)?;
+            let mut stats = an::RunStats::default();
+            an::write_results(c, &plan, &hits, &mut stats)?;
+            Ok((plan, ctx, todo, stats))
+        })?;
+        sum.total += plan.items.len() as i64;
+        sum.run_id = plan.run_id.clone();
+        let base_done = sum.done;
+        let report = |stats: &an::RunStats, sum: &an::AnalysisRunProgress| {
+            emit(&an::AnalysisRunProgress {
+                run_id: plan.run_id.clone(),
+                status: "running".into(),
+                done: base_done + stats.done,
+                total: sum.total,
+                message: None,
+            })
+        };
+        report(&stats, &sum);
+        let ctx = std::sync::Arc::new(ctx);
+        let mut queue = an::make_batches(&plan, &todo, batch_size).into_iter();
+        let mut set = tokio::task::JoinSet::new();
+        let mut status = "done";
+        loop {
+            while set.len() < concurrency && !ANALYSIS_CANCEL.load(Ordering::SeqCst) {
+                let Some(job) = queue.next() else { break };
+                let (ctx, llm) = (ctx.clone(), llm.clone());
+                set.spawn(async move { an::ask_batch(&ctx, &llm, &job, base).await });
+            }
+            let Some(joined) = set.join_next().await else { break };
+            let outcome = joined.map_err(|e| AppError::new("join", e.to_string())).and_then(|r| r);
+            match outcome {
+                Ok(b) => {
+                    stats.tokens_in += b.tokens_in;
+                    stats.tokens_out += b.tokens_out;
+                    if let Some(c) = b.cost {
+                        *stats.cost.get_or_insert(0.0) += c;
+                    }
+                    if let Err(e) = doc_write_on(&state, &work, |c| an::write_results(c, &plan, &b.results, &mut stats)) {
+                        set.abort_all();
+                        sum.status = "failed".into();
+                        messages.push(e.message.clone());
+                        break 'tables;
+                    }
+                    report(&stats, &sum);
+                }
+                Err(e) => {
+                    set.abort_all();
+                    status = "failed";
+                    messages.push(format!("เรียก AI ไม่สำเร็จ: {}", e.message));
+                    break;
+                }
+            }
+            if ANALYSIS_CANCEL.load(Ordering::SeqCst) && status == "done" {
+                status = "cancelled";
+            }
+        }
+        if status == "cancelled" {
+            // let batches already sent finish; their answers are paid for
+            while let Some(joined) = set.join_next().await {
+                if let Ok(Ok(b)) = joined {
+                    stats.tokens_in += b.tokens_in;
+                    stats.tokens_out += b.tokens_out;
+                    let _ = doc_write_on(&state, &work, |c| an::write_results(c, &plan, &b.results, &mut stats));
+                }
+            }
+        }
+        let p = doc_write_on(&state, &work, |c| an::finish_run(c, &plan, &stats, status))?;
+        sum.done += p.done;
+        if let Some(m) = p.message {
+            messages.push(m);
+        }
+        if status != "done" {
+            sum.status = status.into();
+            break;
+        }
+    }
+    sum.message = Some(messages.join(" · "));
+    let mut saved = false;
+    if !was_dirty && has_path && sum.done > 0 {
+        let mut doc = state.document.lock();
+        if doc.as_ref().map(|s| s.work_path.as_path()) == Some(work.as_path()) {
+            saved = crate::document::session::save_document(&mut doc).is_ok();
+        }
+    }
+    let session = state.document.lock().as_ref().map(|s| s.dto());
+    emit(&sum);
+    Ok(AnalysisRunOutcome { progress: sum, saved, session })
+}
+
+#[tauri::command]
+pub fn cancel_analysis() {
+    ANALYSIS_CANCEL.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
 #[derive(serde::Deserialize)]

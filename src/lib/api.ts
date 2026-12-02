@@ -63,6 +63,7 @@ import type {
   PivotV2Result,
   DocChatResult,
   AnalysisRunProgress,
+  AnalysisRunOutcome,
 } from "./types";
 import { createMockBackend } from "./mock";
 
@@ -71,6 +72,8 @@ export interface EventMap {
   "update-progress": UpdateProgress;
   "classify://progress": ClassifyProgress;
   "insight://progress": import("./types").InsightProgress;
+  /** v2 Analysis run (Gateway batches): running … then the final done/failed/cancelled */
+  "analysis://progress": AnalysisRunProgress;
   /** a .incask double-clicked while IncAsk was already open */
   "open-incask": string;
 }
@@ -231,7 +234,8 @@ export interface Backend {
   pivotQueryV2(query: PivotQueryV2): Promise<PivotV2Result>;
   modelChat(message: string, history?: { role: "user" | "assistant"; text: string }[]): Promise<DocChatResult>;
   reportChat(message: string, history?: { role: "user" | "assistant"; text: string }[]): Promise<DocChatResult>;
-  runAnalysis(tableId: string, newRowsOnly?: boolean): Promise<AnalysisRunProgress>;
+  runAnalysis(tableId: string, newRowsOnly?: boolean): Promise<AnalysisRunOutcome>;
+  cancelAnalysis(): Promise<void>;
   /** Convert a v0.6 project sqlite (by id or path) into a new `.incask` at dest */
   importLegacyProject(opts: { projectId?: string | null; path?: string | null; dest: string }): Promise<{
     path: string;
@@ -402,6 +406,7 @@ function createTauriBackend(): Backend {
     modelChat: (message, history) => call("model_chat", { message, history: history ?? [] }),
     reportChat: (message, history) => call("report_chat", { message, history: history ?? [] }),
     runAnalysis: (tableId, newRowsOnly) => call("run_analysis", { tableId, newRowsOnly: !!newRowsOnly }),
+    cancelAnalysis: () => call("cancel_analysis"),
     importLegacyProject: (opts) =>
       call("import_legacy_project", {
         projectId: opts.projectId ?? null,
