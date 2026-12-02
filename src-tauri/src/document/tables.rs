@@ -117,6 +117,8 @@ pub struct DocTablePage {
     pub total: i64,
     pub columns: Vec<DocColumn>,
     pub rows: Vec<serde_json::Map<String, serde_json::Value>>,
+    /// requested columns of tables with no line (path) to the base table
+    pub unlinked: Vec<String>,
 }
 
 fn ui_kind(kind: &str) -> String {
@@ -305,15 +307,75 @@ pub fn delete_relationship(conn: &Connection, id: &str) -> AppResult<()> {
     model::delete_relationship(conn, id)
 }
 
-struct Join {
-    alias: String,
-    phys: String,
-    left: String,
-    right: String,
-    col: String,
-    out_name: String,
+/// One hop of the model graph: `from.from_col = to.to_col` (`_row` / `_src_row` for the implicit
+/// link between an Analysis table and its source).
+#[derive(Debug, Clone)]
+pub(crate) struct Edge {
+    pub from: String,
+    pub from_col: String,
+    pub to: String,
+    pub to_col: String,
 }
 
+/// Active relationships (both directions) + Analysis ↔ source table.
+pub(crate) fn model_edges(conn: &Connection) -> AppResult<Vec<Edge>> {
+    let mut out = Vec::new();
+    for r in model::list_relationships(conn)?.into_iter().filter(|r| r.active) {
+        out.push(Edge { from: r.from_table.clone(), from_col: r.from_col.clone(), to: r.to_table.clone(), to_col: r.to_col.clone() });
+        out.push(Edge { from: r.to_table, from_col: r.to_col, to: r.from_table, to_col: r.from_col });
+    }
+    for (analysis_id, source_id) in analysis::source_links(conn)? {
+        out.push(Edge { from: analysis_id.clone(), from_col: "_src_row".into(), to: source_id.clone(), to_col: "_row".into() });
+        out.push(Edge { from: source_id, from_col: "_row".into(), to: analysis_id, to_col: "_src_row".into() });
+    }
+    Ok(out)
+}
+
+/// Shortest path base → target (at most 3 hops).
+pub(crate) fn path_to(edges: &[Edge], base: &str, target: &str) -> Option<Vec<Edge>> {
+    if base == target {
+        return Some(Vec::new());
+    }
+    let mut seen: HashSet<String> = HashSet::from([base.to_string()]);
+    let mut frontier: Vec<(String, Vec<Edge>)> = vec![(base.to_string(), Vec::new())];
+    for _ in 0..3 {
+        let mut next = Vec::new();
+        for (at, path) in &frontier {
+            for e in edges.iter().filter(|e| &e.from == at) {
+                if !seen.insert(e.to.clone()) {
+                    continue;
+                }
+                let mut p = path.clone();
+                p.push(e.clone());
+                if e.to == target {
+                    return Some(p);
+                }
+                next.push((e.to.clone(), p));
+            }
+        }
+        frontier = next;
+    }
+    None
+}
+
+/// `"<table name or id>.<column>"` → (table, column). Longest table name wins (names may contain dots).
+fn split_qualified<'a>(tables: &'a [DocTable], requested: &str) -> Option<(&'a DocTable, String)> {
+    tables
+        .iter()
+        .filter_map(|t| {
+            [t.name.as_str(), t.id.as_str()]
+                .into_iter()
+                .find(|n| requested.len() > n.len() + 1 && requested.starts_with(n) && requested.as_bytes()[n.len()] == b'.')
+                .map(|n| (t, n.len()))
+        })
+        .max_by_key(|(_, n)| *n)
+        .map(|(t, n)| (t, requested[n + 1..].to_string()))
+}
+
+/// Rows of one table with columns of linked tables (SPEC_v2 §5). A column of another table is asked
+/// for as `"<table>.<column>"`; it joins along the model's lines (up to 3 hops, plus Analysis ↔
+/// source). Each hop takes ONE matching row (the first by `_row`), so the base table's rows are never
+/// duplicated by a many-side match. Columns that cannot be linked come back in `unlinked`.
 pub fn query_doc_table(conn: &Connection, q: &DocTableQuery) -> AppResult<DocTablePage> {
     let table = model::find_table(conn, &q.table_id)?;
     let summary = to_summary(conn, &table)?;
@@ -321,56 +383,75 @@ pub fn query_doc_table(conn: &Connection, q: &DocTableQuery) -> AppResult<DocTab
         Some(cols) => cols.clone(),
         None => summary.columns.iter().map(|c| c.name.clone()).collect(),
     };
-    let base_names: HashSet<&str> = table.columns.iter().map(|c| c.name.as_str()).collect();
-    let rels = model::list_relationships(conn)?;
-    let mut joins: Vec<Join> = Vec::new();
+    let all = model::list_tables(conn)?;
+    let edges = model_edges(conn)?;
+    // alias per joined path (key = table ids along the path)
+    let mut aliases: Vec<(String, String)> = Vec::new();
+    let mut from = format!("{} AS b", model::quote_ident(&model::physical_name(&table.id)?));
     let mut out_cols: Vec<DocColumn> = Vec::new();
+    let mut select: Vec<String> = Vec::new();
+    let mut unlinked: Vec<String> = Vec::new();
     for name in &wanted {
         if let Some(col) = summary.columns.iter().find(|c| c.name == *name) {
             out_cols.push(col.clone());
+            select.push(format!("b.{}", model::quote_ident(&col.name)));
             continue;
         }
-        if let Some((other, left, right, col_name)) = find_join(&table, name, &rels, conn)? {
-            let alias = format!("j{}", joins.len() + 1);
-            let kind = other.columns.iter().find(|c| c.name == col_name).map(|c| ui_col_kind(&c.col_type)).unwrap_or_else(|| "text".into());
-            joins.push(Join {
-                alias: alias.clone(),
-                phys: model::physical_name(&other.id)?,
-                left: left.to_string(),
-                right: right.to_string(),
-                col: col_name.to_string(),
-                out_name: name.clone(),
-            });
-            out_cols.push(DocColumn { name: name.clone(), kind, key: false });
-            let _ = alias;
-        } else if !base_names.contains(name.as_str()) {
-            out_cols.push(DocColumn { name: name.clone(), kind: "text".into(), key: false });
+        // "<table>.<col>", or a bare name found in a linked table (older views)
+        let target = match split_qualified(&all, name) {
+            Some((t, col)) if t.id == table.id => {
+                if t.columns.iter().any(|c| c.name == col) {
+                    out_cols.push(DocColumn { name: name.clone(), kind: ui_col_kind(&t.columns.iter().find(|c| c.name == col).map(|c| c.col_type.clone()).unwrap_or_default()), key: false });
+                    select.push(format!("b.{}", model::quote_ident(&col)));
+                } else {
+                    unlinked.push(name.clone());
+                }
+                continue;
+            }
+            Some((t, col)) => Some((t.clone(), col)),
+            None => all
+                .iter()
+                .filter(|t| t.id != table.id && t.columns.iter().any(|c| c.name == *name))
+                .filter_map(|t| path_to(&edges, &table.id, &t.id).map(|p| (p.len(), t)))
+                .min_by_key(|(n, _)| *n)
+                .map(|(_, t)| (t.clone(), name.clone())),
+        };
+        let Some((other, col)) = target else {
+            unlinked.push(name.clone());
+            continue;
+        };
+        let Some(col_def) = other.columns.iter().find(|c| c.name == col) else {
+            unlinked.push(name.clone());
+            continue;
+        };
+        let Some(path) = path_to(&edges, &table.id, &other.id) else {
+            unlinked.push(name.clone());
+            continue;
+        };
+        let mut prev = "b".to_string();
+        let mut key = String::new();
+        for e in &path {
+            key.push_str(&e.to);
+            key.push('>');
+            if let Some((_, a)) = aliases.iter().find(|(k, _)| *k == key) {
+                prev = a.clone();
+                continue;
+            }
+            let alias = format!("j{}", aliases.len() + 1);
+            let phys = model::quote_ident(&model::physical_name(&e.to)?);
+            from.push_str(&format!(
+                " LEFT JOIN {phys} AS {alias} ON {alias}._row = (SELECT MIN(x._row) FROM {phys} AS x WHERE x.{} = {prev}.{})",
+                model::quote_ident(&e.to_col),
+                model::quote_ident(&e.from_col)
+            ));
+            aliases.push((key.clone(), alias.clone()));
+            prev = alias;
         }
+        out_cols.push(DocColumn { name: name.clone(), kind: ui_col_kind(&col_def.col_type), key: false });
+        select.push(format!("{prev}.{}", model::quote_ident(&col)));
     }
     if out_cols.is_empty() {
-        return Ok(DocTablePage { total: 0, columns: Vec::new(), rows: Vec::new() });
-    }
-    let base = model::quote_ident(&model::physical_name(&table.id)?);
-    let mut from = format!("{base} AS b");
-    for j in &joins {
-        from.push_str(&format!(
-            " LEFT JOIN {} AS {} ON b.{} = {}.{}",
-            model::quote_ident(&j.phys),
-            j.alias,
-            model::quote_ident(&j.left),
-            j.alias,
-            model::quote_ident(&j.right)
-        ));
-    }
-    let mut select = Vec::new();
-    for col in &out_cols {
-        if let Some(j) = joins.iter().find(|j| j.out_name == col.name) {
-            select.push(format!("{}.{} AS {}", j.alias, model::quote_ident(&j.col), model::quote_ident(&col.name)));
-        } else if base_names.contains(col.name.as_str()) {
-            select.push(format!("b.{}", model::quote_ident(&col.name)));
-        } else {
-            select.push(format!("'' AS {}", model::quote_ident(&col.name)));
-        }
+        return Ok(DocTablePage { total: 0, columns: Vec::new(), rows: Vec::new(), unlinked });
     }
     let mut where_sql = String::new();
     let mut args: Vec<String> = Vec::new();
@@ -378,22 +459,17 @@ pub fn query_doc_table(conn: &Connection, q: &DocTableQuery) -> AppResult<DocTab
         let term = term.chars().take(200).collect::<String>();
         let mut parts = Vec::new();
         for expr in &select {
-            let expr = expr.split(" AS ").next().unwrap_or(expr);
             parts.push(format!("CAST({expr} AS TEXT) LIKE ? ESCAPE '\\'"));
             args.push(like_pat(&term));
         }
-        if !parts.is_empty() {
-            where_sql = format!(" WHERE ({})", parts.join(" OR "));
-        }
+        where_sql = format!(" WHERE ({})", parts.join(" OR "));
     }
     let count_sql = format!("SELECT COUNT(*) FROM {from}{where_sql}");
     let total: i64 = conn.query_row(&count_sql, rusqlite::params_from_iter(args.iter()), |r| r.get(0))?;
     let limit = if q.limit <= 0 { 80 } else { q.limit.min(500) };
     let offset = q.offset.max(0);
-    let page_sql = format!(
-        "SELECT {} FROM {from}{where_sql} ORDER BY b._row LIMIT ? OFFSET ?",
-        select.join(", ")
-    );
+    let select_sql: Vec<String> = select.iter().enumerate().map(|(i, e)| format!("{e} AS c{i}")).collect();
+    let page_sql = format!("SELECT {} FROM {from}{where_sql} ORDER BY b._row LIMIT ? OFFSET ?", select_sql.join(", "));
     let mut stmt = conn.prepare(&page_sql)?;
     let mut bound: Vec<rusqlite::types::Value> = args.into_iter().map(rusqlite::types::Value::Text).collect();
     bound.push(rusqlite::types::Value::Integer(limit));
@@ -403,12 +479,18 @@ pub fn query_doc_table(conn: &Connection, q: &DocTableQuery) -> AppResult<DocTab
     while let Some(r) = rows_q.next()? {
         let mut map = serde_json::Map::new();
         for (i, col) in out_cols.iter().enumerate() {
-            let cell = r.get::<_, Option<String>>(i)?.unwrap_or_default();
-            map.insert(col.name.clone(), serde_json::Value::String(cell));
+            let cell: Option<String> = match r.get_ref(i)? {
+                rusqlite::types::ValueRef::Null => None,
+                rusqlite::types::ValueRef::Integer(n) => Some(n.to_string()),
+                rusqlite::types::ValueRef::Real(f) => Some(f.to_string()),
+                rusqlite::types::ValueRef::Text(t) => Some(String::from_utf8_lossy(t).into_owned()),
+                rusqlite::types::ValueRef::Blob(_) => None,
+            };
+            map.insert(col.name.clone(), serde_json::Value::String(cell.unwrap_or_default()));
         }
         rows.push(map);
     }
-    Ok(DocTablePage { total, columns: out_cols, rows })
+    Ok(DocTablePage { total, columns: out_cols, rows, unlinked })
 }
 
 fn like_pat(term: &str) -> String {
@@ -421,40 +503,6 @@ fn like_pat(term: &str) -> String {
     }
     s.push('%');
     s
-}
-
-fn find_join<'a>(
-    base: &'a DocTable,
-    requested: &str,
-    rels: &'a [model::RelationshipDto],
-    conn: &'a Connection,
-) -> AppResult<Option<(DocTable, String, String, String)>> {
-    let (other_name, col_name) = if let Some((table, col)) = requested.split_once('.') {
-        if model::list_tables(conn)?.iter().any(|t| t.name == table) {
-            (Some(table.to_string()), col.to_string())
-        } else {
-            (None, requested.to_string())
-        }
-    } else {
-        (None, requested.to_string())
-    };
-    for rel in rels.iter().filter(|r| r.active) {
-        let (other_id, left, right) = if rel.from_table == base.id {
-            (rel.to_table.clone(), rel.from_col.clone(), rel.to_col.clone())
-        } else if rel.to_table == base.id {
-            (rel.from_table.clone(), rel.to_col.clone(), rel.from_col.clone())
-        } else {
-            continue;
-        };
-        let other = model::find_table(conn, &other_id)?;
-        if other_name.as_ref().is_some_and(|n| &other.name != n && &other.id != n) {
-            continue;
-        }
-        if other.columns.iter().any(|c| c.name == col_name) {
-            return Ok(Some((other, left, right, col_name)));
-        }
-    }
-    Ok(None)
 }
 
 pub fn resolve_pair(conn: &Connection, from: &str, from_col: &str, to: &str, to_col: &str) -> AppResult<(String, String, String, String)> {

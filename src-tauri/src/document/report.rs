@@ -410,37 +410,51 @@ fn locate<'a>(base: &'a DocTable, joins: &'a [(String, DocTable)], table_id: Opt
     Err(AppError::new("no_column", format!("ไม่พบคอลัมน์ {column}")))
 }
 
+/// Join each other table along the model's lines (up to 3 hops, plus Analysis ↔ source), taking
+/// ONE matching row per hop so a many-side match never counts a base row twice.
 fn build_joins(conn: &Connection, base: &DocTable, ids: &[String]) -> AppResult<(String, Vec<(String, DocTable)>)> {
-    let rels = model::list_relationships(conn)?;
-    let mut joins = Vec::new();
+    let edges = super::tables::model_edges(conn)?;
+    let mut joins: Vec<(String, DocTable)> = Vec::new();
+    let mut by_path: Vec<(String, String)> = Vec::new();
     let mut from = format!("{} AS b", model::quote_ident(&model::physical_name(&base.id)?));
     for id in ids {
         if id == &base.id || id.eq_ignore_ascii_case(&base.name) {
             continue;
         }
-        if joins.iter().any(|(_, t): &(_, DocTable)| t.id == *id || t.name.eq_ignore_ascii_case(id)) {
+        if joins.iter().any(|(_, t)| t.id == *id || t.name.eq_ignore_ascii_case(id)) {
             continue;
         }
         let other = model::find_table(conn, id)?;
-        let rel = rels.iter().find(|r| {
-            r.active && ((r.from_table == base.id && r.to_table == other.id) || (r.to_table == base.id && r.from_table == other.id))
-        });
-        let Some(rel) = rel else {
-            return Err(AppError::new("no_join", format!("ไม่มีเส้นเชื่อมที่เปิดอยู่ไปยัง {}", other.name)));
+        let Some(path) = super::tables::path_to(&edges, &base.id, &other.id) else {
+            return Err(AppError::new("no_join", format!("ไม่มีเส้นเชื่อมที่เปิดอยู่ไปยัง {} — ลากเส้นในหน้าโมเดลก่อน", other.name)));
         };
-        let (left, right) = if rel.from_table == base.id {
-            (rel.from_col.clone(), rel.to_col.clone())
-        } else {
-            (rel.to_col.clone(), rel.from_col.clone())
-        };
-        let alias = format!("j{}", joins.len() + 1);
-        from.push_str(&format!(
-            " LEFT JOIN {} AS {alias} ON b.{} = {alias}.{}",
-            model::quote_ident(&model::physical_name(&other.id)?),
-            model::quote_ident(&left),
-            model::quote_ident(&right)
-        ));
-        joins.push((alias, other));
+        let mut prev = "b".to_string();
+        let mut key = String::new();
+        for e in &path {
+            key.push_str(&e.to);
+            key.push('>');
+            if let Some((_, a)) = by_path.iter().find(|(k, _)| *k == key) {
+                prev = a.clone();
+                continue;
+            }
+            let alias = format!("j{}", by_path.len() + 1);
+            let phys = model::quote_ident(&model::physical_name(&e.to)?);
+            from.push_str(&format!(
+                " LEFT JOIN {phys} AS {alias} ON {alias}._row = (SELECT MIN(x._row) FROM {phys} AS x WHERE x.{} = {prev}.{})",
+                model::quote_ident(&e.to_col),
+                model::quote_ident(&e.from_col)
+            ));
+            by_path.push((key.clone(), alias.clone()));
+            if e.to == other.id {
+                joins.push((alias.clone(), other.clone()));
+            } else if !joins.iter().any(|(_, t)| t.id == e.to) {
+                joins.push((alias.clone(), model::find_table(conn, &e.to)?));
+            }
+            prev = alias;
+        }
+        if !joins.iter().any(|(_, t)| t.id == other.id) {
+            joins.push((prev, other));
+        }
     }
     Ok((from, joins))
 }

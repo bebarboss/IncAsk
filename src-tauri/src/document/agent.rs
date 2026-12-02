@@ -187,7 +187,9 @@ pub fn execute_tool(conn: &Connection, scope: &str, name: &str, args: &Value, co
                 arg(args, "instruction", "instruction").and_then(|v| v.as_str()),
                 arg(args, "name", "name").and_then(|v| v.as_str()),
             )?;
-            json!({"tableId": id})
+            // created on the user's confirmation, which also covered classifying its rows: the
+            // screen starts the run (Gateway, progress) right away
+            json!({"tableId": id, "startRun": {"table": id, "newRowsOnly": true}, "message": "สร้างตาราง Analysis แล้ว กำลังเริ่มจัดหมวด"})
         }
         "update_analysis" => {
             let id = arg_str(args, "table", "table_id");
@@ -304,7 +306,7 @@ pub fn confirm_card(conn: &Connection, name: &str, args: &Value) -> AppResult<Ch
         "create_analysis" => (
             "สร้างตาราง Analysis".to_string(),
             format!(
-                "จะสร้างตารางผลจัดหมวดจากตาราง \"{}\" ประมาณ {rows} แถว ยังไม่ส่งข้อความไป Gateway จนกว่าจะรัน",
+                "จะสร้างตารางผลจัดหมวดจากตาราง \"{}\" แล้วจัดหมวดด้วย AI ประมาณ {rows} แถว (ส่งข้อความทิกเก็ตไป Gateway)",
                 source.as_ref().map(|t| t.name.as_str()).unwrap_or("")
             ),
             "create-analysis".to_string(),

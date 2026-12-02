@@ -701,6 +701,8 @@ export interface DocTablePage {
   total: number;
   columns: DocColumn[];
   rows: Record<string, string>[];
+  /** requested "<table>.<col>" with no line to the base table in the model */
+  unlinked?: string[];
 }
 
 // ------------------------------------------------------------------ v2 report canvas

@@ -1,7 +1,7 @@
 // Analysis runs (SPEC_v2 §4.2): one place that starts `run_analysis`, follows
 // `analysis://progress`, offers ยกเลิก, and tells the views to reload when it ends.
 import { useCallback, useEffect, useState } from "react";
-import { Loader2, X } from "lucide-react";
+import { AlertTriangle, Loader2, X } from "lucide-react";
 import { th } from "../i18n/th";
 import { api, errMsg } from "../lib/api";
 import type { AnalysisRunOutcome, AnalysisRunProgress } from "../lib/types";
@@ -40,6 +40,26 @@ export function useAnalysisRun() {
   );
 }
 
+/** true while an Analysis run is in progress (any view started it) */
+export function useAnalysisRunning() {
+  const [on, setOn] = useState(false);
+  useEffect(() => {
+    let off: (() => void) | undefined;
+    let alive = true;
+    void api
+      .on("analysis://progress", (p) => setOn(p.status === "running"))
+      .then((u) => {
+        if (alive) off = u;
+        else u();
+      });
+    return () => {
+      alive = false;
+      off?.();
+    };
+  }, []);
+  return on;
+}
+
 /** Floating strip while a run is in progress: n / N, bar, ยกเลิก. */
 export function AnalysisRunBar() {
   const [p, setP] = useState<AnalysisRunProgress | null>(null);
@@ -50,12 +70,9 @@ export function AnalysisRunBar() {
     let alive = true;
     void api
       .on("analysis://progress", (prog) => {
-        if (prog.status === "running") {
-          setP(prog);
-        } else {
-          setP(null);
-          setStopping(false);
-        }
+        setStopping(false);
+        // done → the toast says it; failed / cancelled stays until closed (a toast is easy to miss)
+        setP(prog.status === "done" ? null : prog);
       })
       .then((u) => {
         if (alive) off = u;
@@ -68,6 +85,20 @@ export function AnalysisRunBar() {
   }, []);
 
   if (!p) return null;
+  if (p.status !== "running") {
+    return (
+      <div className={`analysis-run-bar ${p.status === "failed" ? "failed" : ""}`} role="alert">
+        {p.status === "failed" ? <AlertTriangle size={16} strokeWidth={1.8} aria-hidden /> : null}
+        <span className="analysis-run-text wrap">
+          {(p.status === "failed" ? th.analysisRunFailed : th.analysisRunCancelled)}
+          {p.message ? ` — ${p.message}` : ""}
+        </span>
+        <button type="button" className="icon-btn" aria-label={th.analysisRunDismiss} onClick={() => setP(null)}>
+          <X size={16} strokeWidth={1.8} />
+        </button>
+      </div>
+    );
+  }
   const pct = p.total > 0 ? Math.min(100, Math.round((p.done / p.total) * 100)) : 0;
   return (
     <div className="analysis-run-bar" role="status" aria-live="polite">

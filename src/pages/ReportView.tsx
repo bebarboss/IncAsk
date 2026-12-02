@@ -136,7 +136,7 @@ export default function ReportView({ present, onPresentChange }: Props) {
     return () => window.removeEventListener("keydown", onKey);
   }, [isPresent, setPresent]);
 
-  const addVisual = async (type: ReportVisualType) => {
+  const addVisual = async (type: ReportVisualType, fieldsJson?: Record<string, unknown>) => {
     if (!pageId) return;
     try {
       const vis = await api.createVisual({
@@ -147,6 +147,7 @@ export default function ReportView({ present, onPresentChange }: Props) {
         y: 40 + visuals.length * 20,
         w: type === "card" ? 200 : type === "slicer" ? 180 : 400,
         h: type === "card" ? 120 : type === "slicer" ? 260 : 280,
+        ...(fieldsJson ? { fieldsJson } : {}),
       });
       const pid = pageId;
       await loadVisuals(pid);
@@ -168,6 +169,7 @@ export default function ReportView({ present, onPresentChange }: Props) {
             y: vis.y,
             w: vis.w,
             h: vis.h,
+            ...(fieldsJson ? { fieldsJson } : {}),
           });
           await loadVisuals(pid);
           setSelected(again.id);
@@ -564,7 +566,7 @@ export default function ReportView({ present, onPresentChange }: Props) {
                 drill={drill}
                 onClearDrill={() => setDrill(null)}
                 onPatch={patchVisual}
-                onCreateType={(t) => void addVisual(t)}
+                onCreateType={(t, f) => void addVisual(t, f)}
                 onOpenData={() => app.setView("data")}
               />
             </>

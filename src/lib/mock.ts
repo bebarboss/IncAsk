@@ -6,6 +6,7 @@ import type { Backend, DrillCell, EventMap, EventName } from "./api";
 import { createModelStore } from "./mockModel";
 import type {
   AnalysisRunProgress,
+  DocColumn,
   ClassifyProgress,
   DocChatResult,
   DocTableDescribe,
@@ -1340,16 +1341,38 @@ export function createMockBackend(): Backend {
       if (term) {
         rows = rows.filter((r) => Object.values(r).some((v) => v.toLowerCase().includes(term)));
       }
-      const cols = q.columns?.length
-        ? t.columns.filter((c) => q.columns!.includes(c.name))
-        : t.columns.filter((c) => !c.hidden);
+      // "<table>.<col>" = a column of another table (mock: joined by row position)
+      const joined = (name: string) => {
+        const other = docTables
+          .filter((x) => x.id !== t.id && name.startsWith(`${x.name}.`))
+          .sort((a, b) => b.name.length - a.name.length)[0];
+        if (!other) return null;
+        const col = name.slice(other.name.length + 1);
+        const c = other.columns.find((x) => x.name === col);
+        return c ? { other, col: c } : null;
+      };
+      const wanted = q.columns?.length ? q.columns : t.columns.filter((c) => !c.hidden).map((c) => c.name);
+      const cols: DocColumn[] = [];
+      const unlinked: string[] = [];
+      for (const name of wanted) {
+        const own = t.columns.find((c) => c.name === name);
+        if (own) cols.push(own);
+        else if (joined(name)) cols.push({ ...joined(name)!.col, name, key: false });
+        else unlinked.push(name);
+      }
       const total = rows.length;
-      const slice = rows.slice(q.offset, q.offset + q.limit).map((r) => {
+      const slice = rows.slice(q.offset, q.offset + q.limit).map((r, i) => {
         const row: Record<string, string> = {};
-        for (const c of cols) row[c.name] = r[c.name] ?? "";
+        for (const c of cols) {
+          const j = joined(c.name);
+          if (j) {
+            const otherRows = allRows(j.other.id);
+            row[c.name] = otherRows.length ? otherRows[(q.offset + i) % otherRows.length][j.col.name] ?? "" : "";
+          } else row[c.name] = r[c.name] ?? "";
+        }
         return row;
       });
-      const page: DocTablePage = { total, columns: cols, rows: slice };
+      const page: DocTablePage = { total, columns: cols, rows: slice, unlinked };
       return clone(page);
     },
     listReportPages: async () => {

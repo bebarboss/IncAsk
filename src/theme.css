@@ -1564,3 +1564,30 @@ code { font-family: var(--mono); font-size: 12.5px; background: var(--code); col
 .analysis-run-text { white-space: nowrap; }
 .analysis-run-track { flex: 1; height: 6px; border-radius: 3px; background: var(--border); overflow: hidden; min-width: 80px; }
 .analysis-run-fill { height: 100%; background: var(--accent); transition: width 0.3s ease; }
+.analysis-run-bar.failed { border-color: var(--err-border); background: var(--err-bg); color: var(--err-text); }
+.analysis-run-bar.failed svg { color: var(--err-text); flex: none; }
+.analysis-run-text.wrap { white-space: normal; max-width: 520px; }
+
+/* data view: joined column header + base table badge */
+.data-col-src { display: block; font-size: 11px; font-weight: 400; color: var(--muted); }
+.data-base-badge { margin-left: auto; font-size: 11px; padding: 1px 6px; border-radius: 6px; background: var(--accent-soft); color: var(--accent-ink); }
+
+/* AI working: a colour ring runs around the chat box (model + report chat) */
+@property --ai-ring-angle { syntax: "<angle>"; initial-value: 0deg; inherits: false; }
+.agent-chat.thinking {
+  border: 2px solid transparent;
+  background:
+    linear-gradient(var(--surface), var(--surface)) padding-box,
+    conic-gradient(from var(--ai-ring-angle), #217346, #2EB872, #3FA9F5, #8B5CF6, #E879F9, #F59E0B, #217346) border-box;
+  animation: ai-ring-spin 2.4s linear infinite;
+  box-shadow: 0 0 0 4px rgba(63, 169, 245, 0.10), var(--shadow);
+}
+@keyframes ai-ring-spin { to { --ai-ring-angle: 360deg; } }
+@media (prefers-reduced-motion: reduce) { .agent-chat.thinking { animation-duration: 12s; } }
+
+/* report: Power BI-style data list with checkboxes */
+.report-data-inline { margin-top: 14px; border-top: 1px solid var(--border-soft); padding-top: 10px; }
+.report-data-col { cursor: pointer; }
+.report-data-col input { accent-color: var(--accent); }
+.report-data-kind { margin-left: auto; font-size: 11px; color: var(--muted); }
+.report-data-used { font-weight: 700; color: var(--accent-ink); }

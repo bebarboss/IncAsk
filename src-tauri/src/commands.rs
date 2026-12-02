@@ -1322,6 +1322,18 @@ pub struct AnalysisRunOutcome {
 /// file had no other unsaved edits; otherwise the file stays "ยังไม่ได้บันทึก".
 #[tauri::command]
 pub async fn run_analysis(app: AppHandle, table_id: String, new_rows_only: bool) -> AppResult<AnalysisRunOutcome> {
+    let out = run_analysis_inner(app.clone(), table_id, new_rows_only).await;
+    if let Err(e) = &out {
+        // errors before / outside the batches (no key run, missing column, busy …) also reach the bar
+        let _ = app.emit(
+            "analysis://progress",
+            crate::document::analysis::AnalysisRunProgress { run_id: String::new(), status: "failed".into(), done: 0, total: 0, message: Some(e.message.clone()) },
+        );
+    }
+    out
+}
+
+async fn run_analysis_inner(app: AppHandle, table_id: String, new_rows_only: bool) -> AppResult<AnalysisRunOutcome> {
     use crate::document::analysis as an;
     use std::sync::atomic::Ordering;
     let state = app.state::<AppState>();

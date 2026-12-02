@@ -9,7 +9,7 @@ import {
 import { th } from "../i18n/th";
 import { api } from "../lib/api";
 import type { ChatConfirmCard, ChatTurnPart, DocChatResult } from "../lib/types";
-import { useAnalysisRun } from "./AnalysisRun";
+import { useAnalysisRun, useAnalysisRunning } from "./AnalysisRun";
 
 /** confirm card ids `run-new:<table>` / `run-all:<table>` (see agent.rs confirm_card) */
 function runTarget(id: string): { table: string; newRowsOnly: boolean } | null {
@@ -128,6 +128,7 @@ export function AgentChat({ scope, className }: Props) {
   }, [messages, open, pendingConfirm, scrollEnd]);
 
   const startRun = useAnalysisRun();
+  const running = useAnalysisRunning();
   const runFromChat = useCallback(async (table: string, newRowsOnly: boolean) => {
     const out = await startRun(table, newRowsOnly);
     if (!out) return;
@@ -152,7 +153,7 @@ export function AgentChat({ scope, className }: Props) {
     if (confirm) setPendingConfirm(confirm);
     // a confirmed run_analysis typed in chat ("ยืนยัน") comes back as a start marker
     const start = result.parts
-      .map((p) => (p.type === "tool" && p.tool?.name === "run_analysis"
+      .map((p) => (p.type === "tool" && (p.tool?.name === "run_analysis" || p.tool?.name === "create_analysis")
         ? (p.tool.args as { startRun?: { table?: string; newRowsOnly?: boolean } } | undefined)?.startRun
         : undefined))
       .find(Boolean);
@@ -232,7 +233,7 @@ export function AgentChat({ scope, className }: Props) {
   };
 
   return (
-    <div className={`agent-chat ${open ? "open" : "collapsed"} ${className ?? ""}`.trim()}>
+    <div className={`agent-chat ${open ? "open" : "collapsed"} ${busy || running ? "thinking" : ""} ${className ?? ""}`.replace(/\s+/g, " ").trim()}>
       <div className="agent-chat-bar">
         <button
           type="button"

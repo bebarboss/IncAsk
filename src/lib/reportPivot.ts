@@ -33,17 +33,17 @@ function toDim(column: string, zone: string, fields: Record<string, unknown>, ta
   };
 }
 
-function toMeasure(raw: string, fields: Record<string, unknown>, tableId: string): PivotMeasureV2 {
-  const meta = readMeta(fields, "values", raw);
+function toMeasure(raw: string, fields: Record<string, unknown>, tableId: string, zone = "values", metaColumn = raw): PivotMeasureV2 {
+  const meta = readMeta(fields, zone, metaColumn);
   const low = raw.toLowerCase();
   if (low === "count" || low === "นับ" || meta.agg === "count") {
     return { column: meta.agg === "count" ? "" : "", agg: "count", showAs: meta.showAs ?? "", tableId };
   }
   if (low.startsWith("sum:") || low.startsWith("ผลรวม:")) {
-    return { column: raw.split(":").slice(1).join(":") || raw, agg: "sum", showAs: meta.showAs ?? "", tableId };
+    return { column: raw.split(":").slice(1).join(":") || raw, agg: "sum", showAs: meta.showAs ?? "", tableId: meta.tableId ?? tableId };
   }
   if (low.startsWith("avg:") || low.startsWith("เฉลี่ย:")) {
-    return { column: raw.split(":").slice(1).join(":") || raw, agg: "avg", showAs: meta.showAs ?? "", tableId };
+    return { column: raw.split(":").slice(1).join(":") || raw, agg: "avg", showAs: meta.showAs ?? "", tableId: meta.tableId ?? tableId };
   }
   return {
     column: meta.agg && meta.agg !== "count" ? raw : raw === "count" ? "" : raw,
@@ -73,15 +73,19 @@ export function visualToPivotQuery(
   const measure = typeof fields.measure === "string" ? fields.measure.trim() : "";
   const legend = typeof fields.legend === "string" ? fields.legend.trim() : "";
 
-  const rows: PivotDimV2[] = (rowNames.length ? rowNames : x ? [x] : []).map((c) => toDim(c, "rows", fields, tableId));
-  const cols: PivotDimV2[] = (colNames.length ? colNames : legend ? [legend] : []).map((c) => toDim(c, "cols", fields, tableId));
+  const rows: PivotDimV2[] = rowNames.length
+    ? rowNames.map((c) => toDim(c, "rows", fields, tableId))
+    : x ? [toDim(x, "x", fields, tableId)] : [];
+  const cols: PivotDimV2[] = colNames.length
+    ? colNames.map((c) => toDim(c, "cols", fields, tableId))
+    : legend ? [toDim(legend, "legend", fields, tableId)] : [];
   let values: PivotMeasureV2[];
   if (valueNames.length) {
     values = valueNames.map((v) => toMeasure(v, fields, tableId));
   } else if (y) {
-    values = [toMeasure(y === "count" ? "count" : `sum:${y}`, fields, tableId)];
+    values = [toMeasure(y === "count" ? "count" : `sum:${y}`, fields, tableId, "y", y)];
   } else if (measure) {
-    values = [toMeasure(measure === "count" ? "count" : measure, fields, tableId)];
+    values = [toMeasure(measure === "count" ? "count" : measure, fields, tableId, "measure", measure)];
   } else if (visual.type === "pivot" || visual.type === "card" || visual.type === "bar" || visual.type === "stacked_bar" || visual.type === "line" || visual.type === "donut") {
     values = [{ column: "", agg: "count", showAs: "", tableId }];
   } else {
@@ -91,7 +95,7 @@ export function visualToPivotQuery(
   if (!rows.length && visual.type === "pivot") return null;
 
   const filters: PivotFilterV2[] = [
-    ...filterNames.map((c) => ({ column: c, tableId, values: [] as string[] })),
+    ...filterNames.map((c) => ({ column: c, tableId: readMeta(fields, "filters", c).tableId ?? tableId, values: [] as string[] })),
     ...extraFilters.filter((f) => f.values.length > 0),
   ];
 
