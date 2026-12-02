@@ -348,11 +348,17 @@ export function createMockBackend(): Backend {
       rowCount: 1284,
       box: { x: 200, y: 360, w: 260, h: 240 },
       columns: [
+        { name: "เลขอินซิเดนต์", kind: "text" },
+        { name: "วันที่แจ้ง", kind: "date" },
+        { name: "เซอร์วิส", kind: "text" },
         { name: "หัวข้อหลัก", kind: "text" },
         { name: "หัวข้อย่อย", kind: "text" },
         { name: "ความมั่นใจ", kind: "number" },
       ],
       rows: PREVIEW_ROWS.map((_, i) => ({
+        "เลขอินซิเดนต์": `INC${1000000 + i}`,
+        "วันที่แจ้ง": "2026-10-01",
+        "เซอร์วิส": ["Internet", "IPTV", "Mobile"][i % 3],
         "หัวข้อหลัก": ["การเชื่อมต่อ", "คุณภาพภาพ", "บิลและค่าบริการ"][i % 3],
         "หัวข้อย่อย": ["เน็ตหลุด", "ภาพกระตุก", "บิลผิด"][i % 3],
         "ความมั่นใจ": String(0.72 + (i % 5) * 0.05),

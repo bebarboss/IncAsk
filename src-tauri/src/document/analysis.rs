@@ -165,7 +165,7 @@ fn load_stored(conn: &Connection, table_id: &str) -> AppResult<Stored> {
     })
 }
 
-/// Columns stored on the physical analysis table (carry + AI outputs).
+/// Columns on the physical analysis table and on the model canvas (carry + AI outputs).
 fn physical_columns(def: &AnalysisDef) -> Vec<String> {
     let mut out = Vec::new();
     for name in def
@@ -183,18 +183,13 @@ fn physical_columns(def: &AnalysisDef) -> Vec<String> {
     out
 }
 
-/// Columns shown on the model canvas / Data panel: AI-added fields only.
-/// Source fields stay on the source table — link them with relationships.
 fn schema_columns(def: &AnalysisDef) -> Vec<String> {
-    let mut out = Vec::new();
-    for name in def.output_columns.iter().chain(def.extra_ai_columns.iter().map(|e| &e.name)) {
-        let name = name.trim();
-        if name.is_empty() || system_col(name) || out.iter().any(|c| c == name) {
-            continue;
-        }
-        out.push(name.to_string());
-    }
-    out
+    physical_columns(def)
+}
+
+fn has_ai_outputs(def: &AnalysisDef) -> bool {
+    def.output_columns.iter().any(|c| !c.trim().is_empty() && !system_col(c))
+        || def.extra_ai_columns.iter().any(|e| !e.name.trim().is_empty() && !system_col(&e.name))
 }
 
 fn require_cols(table: &DocTable, names: &[String], what: &str) -> AppResult<()> {
@@ -326,7 +321,7 @@ pub fn create_analysis(conn: &Connection, def_json: &Value, instruction: Option<
     let id = new_table_id(conn)?;
     let phys_cols = physical_columns(&def);
     let shown = schema_columns(&def);
-    if shown.is_empty() {
+    if !has_ai_outputs(&def) || shown.is_empty() {
         return Err(AppError::new("bad_def", "ตาราง Analysis ต้องมีอย่างน้อยหนึ่งคอลัมน์ผลลัพธ์"));
     }
     create_physical(conn, &id, &phys_cols)?;
@@ -370,7 +365,6 @@ pub fn update_analysis(conn: &Connection, table_id: &str, def_json: &Value, inst
     let existing = model::column_names(conn, table_id)?;
     let phys = model::quote_ident(&model::physical_name(table_id)?);
     let mut sort = existing.len() as i64;
-    // Carry may live only on the physical table; canvas schema lists AI outputs only.
     for c in physical_columns(&def) {
         if system_col(&c) {
             continue;
@@ -491,7 +485,6 @@ pub fn default_def_for(conn: &Connection, source_id: &str) -> AppResult<Value> {
     } else {
         text_columns
     };
-    // Canvas shows AI outputs only — leave carry empty; join back via relationships.
     let taxonomy = tax.map(|t| {
         let levels: Vec<String> = t
             .columns
@@ -518,12 +511,29 @@ pub fn default_def_for(conn: &Connection, source_id: &str) -> AppResult<Value> {
     if !output.iter().any(|c| c == "ความมั่นใจ") {
         output.push("ความมั่นใจ".into());
     }
+    // Carry identity / context cols onto the analysis box (SPEC §4.2); skip text sent to the LLM.
+    let mut carry_columns: Vec<String> = Vec::new();
+    if let Some(key) = source.key_column.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if !text_columns.iter().any(|c| c == key) {
+            carry_columns.push(key.to_string());
+        }
+    }
+    for c in &source.columns {
+        let n = c.name.to_lowercase();
+        let look = ["เลข", "ticket", "incident", "วันที่", "date", "เดือน", "month", "เซอร์วิส", "service"];
+        if look.iter().any(|w| n.contains(w))
+            && !text_columns.iter().any(|t| t == &c.name)
+            && !carry_columns.iter().any(|t| t == &c.name)
+        {
+            carry_columns.push(c.name.clone());
+        }
+    }
     Ok(json!({
         "source_table": source.id,
         "text_columns": text_columns,
         "taxonomy": taxonomy,
         "output_columns": output,
-        "carry_columns": [],
+        "carry_columns": carry_columns,
         "low_confidence": 0.7,
         "instruction": "จัดหมวดจากข้อความตามตารางอ้างอิง"
     }))
@@ -1072,8 +1082,7 @@ mod tests {
         });
         let id = create_analysis(&c, &def, None, Some("ผล")).unwrap();
         let shown = model::column_names(&c, &id).unwrap();
-        assert_eq!(shown, vec!["หมวด".to_string()], "canvas schema is AI outputs only");
-        assert!(!shown.iter().any(|c| c == "เลข"), "carry key stays off the canvas");
+        assert_eq!(shown, vec!["เลข".to_string(), "หมวด".to_string()], "canvas shows carry + AI outputs");
         let first = run_one(&c, &id, true, "m").unwrap();
         assert_eq!(first.total, 2);
         let phys = model::quote_ident(&model::physical_name(&id).unwrap());

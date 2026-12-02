@@ -69,7 +69,7 @@ pub fn tool_definitions(scope: &str) -> AppResult<Value> {
             ("describe_table", "ชื่อคอลัมน์ ชนิด และตัวอย่างไม่เกิน 5 แถว", props(&[("table", "string")])),
             ("create_relationship", "สร้างเส้นเชื่อมระหว่างสองคอลัมน์", props(&[("fromTable", "string"), ("fromCol", "string"), ("toTable", "string"), ("toCol", "string")])),
             ("update_relationship", "แก้ cardinality หรือปิดเส้นเชื่อม", props(&[("id", "string"), ("cardinality", "string"), ("active", "boolean")])),
-            ("create_analysis", "สร้างตาราง Analysis — def.output_columns = คอลัมน์ผลที่ AI เพิ่มเท่านั้น (ว่าง carry_columns) แล้วให้ผู้ใช้ลากเส้นเชื่อมกลับตารางต้นทาง", props(&[("def", "object"), ("name", "string"), ("instruction", "string")])),
+            ("create_analysis", "สร้างตาราง Analysis — carry_columns คัดลอกคีย์/บริบทจากต้นทาง และ output_columns เป็นคอลัมน์ผล AI", props(&[("def", "object"), ("name", "string"), ("instruction", "string")])),
             ("update_analysis", "แก้ def หรือคำสั่งของตาราง Analysis", props(&[("table", "string"), ("def", "object"), ("instruction", "string")])),
             ("run_analysis", "จัดหมวดเฉพาะแถวที่ยังไม่มีผล", props(&[("table", "string"), ("newRowsOnly", "boolean")])),
             ("rename_table", "เปลี่ยนชื่อตาราง", props(&[("table", "string"), ("name", "string")])),
