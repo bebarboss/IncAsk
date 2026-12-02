@@ -22,10 +22,11 @@ import {
 } from "lucide-react";
 import { AgentChat } from "../components/AgentChat";
 import { mockDrillFromPivotCell, ReportInspector } from "../components/ReportInspector";
+import { ReportChartVisual, ReportPivotVisual, ReportSlicerVisual } from "../components/ReportPivotVisual";
 import { docUndo } from "../components/UndoStack";
 import { th } from "../i18n/th";
 import { api, errMsg } from "../lib/api";
-import type { ReportDrillInfo, ReportPage, ReportVisual, ReportVisualPatch, ReportVisualType } from "../lib/types";
+import type { PivotFilterV2, ReportDrillInfo, ReportPage, ReportVisual, ReportVisualPatch, ReportVisualType } from "../lib/types";
 import { useApp } from "../state";
 
 const VISUAL_ICONS: Record<ReportVisualType, typeof Table2> = {
@@ -67,6 +68,8 @@ export default function ReportView({ present, onPresentChange }: Props) {
   const [zoom, setZoom] = useState(1);
   const [err, setErr] = useState<string | null>(null);
   const [drill, setDrill] = useState<ReportDrillInfo | null>(null);
+  /** Slicer visual id → selected values (empty = all). Applied as cross-filters to other visuals. */
+  const [slicerSel, setSlicerSel] = useState<Record<string, string[]>>({});
   /** Live x/y/w/h while dragging — avoids waiting on API each pointermove. */
   const [draft, setDraft] = useState<Record<string, { x: number; y: number; w: number; h: number }>>({});
   const dragCleanup = useRef<(() => void) | null>(null);
@@ -77,6 +80,16 @@ export default function ReportView({ present, onPresentChange }: Props) {
   const activeVisual = visuals.find((v) => v.id === selected) ?? visuals[0];
   const pageW = activePage?.width ?? 1280;
   const pageH = activePage?.height ?? 720;
+
+  const crossFilters: PivotFilterV2[] = [];
+  for (const v of visuals) {
+    if (v.type !== "slicer") continue;
+    const field = typeof v.fieldsJson.field === "string" ? v.fieldsJson.field : "";
+    const table = typeof v.fieldsJson.table === "string" ? v.fieldsJson.table : "";
+    const values = slicerSel[v.id] ?? [];
+    if (!field || !values.length) continue;
+    crossFilters.push({ column: field, tableId: table || undefined, values });
+  }
 
   useEffect(() => () => dragCleanup.current?.(), []);
 
@@ -113,6 +126,10 @@ export default function ReportView({ present, onPresentChange }: Props) {
       if (e.key === "F11") {
         e.preventDefault();
         setPresent(!isPresent);
+      }
+      if (e.key === "Escape" && isPresent) {
+        e.preventDefault();
+        setPresent(false);
       }
     };
     window.addEventListener("keydown", onKey);
@@ -323,51 +340,11 @@ export default function ReportView({ present, onPresentChange }: Props) {
   };
 
   const renderVisualBody = (v: ReportVisual) => {
-    if (v.type === "card") {
-      const val = (v.formatJson.value as string) ?? "—";
-      return <div className="vis-card-value">{val}</div>;
-    }
     if (v.type === "pivot") {
-      const heat = !!v.formatJson.heat;
-      const rows: [string, number, number][] = [
-        ["Internet", 412, 201],
-        ["IPTV", 188, 71],
-        ["Mobile", 256, 84],
-      ];
-      return (
-        <table className={`vis-mini-pivot${heat ? " heat-on" : ""}`}>
-          <tbody>
-            {rows.map(([name, a, b]) => (
-              <tr key={name}>
-                <th>{name}</th>
-                <td>
-                  <button
-                    type="button"
-                    className="vis-cell-btn"
-                    onPointerDown={(e) => e.stopPropagation()}
-                    onClick={(e) => { e.stopPropagation(); openDrill(name, a); }}
-                  >
-                    {a}
-                  </button>
-                </td>
-                <td className={heat ? "heat" : undefined}>
-                  <button
-                    type="button"
-                    className="vis-cell-btn"
-                    onPointerDown={(e) => e.stopPropagation()}
-                    onClick={(e) => { e.stopPropagation(); openDrill(name, b); }}
-                  >
-                    {b}
-                  </button>
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      );
+      return <ReportPivotVisual visual={v} crossFilters={crossFilters} onCell={openDrill} />;
     }
-    if (v.type === "donut") {
-      return <div className="vis-donut" aria-hidden />;
+    if (v.type === "card" || v.type === "bar" || v.type === "stacked_bar" || v.type === "line" || v.type === "donut") {
+      return <ReportChartVisual visual={v} crossFilters={crossFilters} onSlice={openDrill} />;
     }
     if (v.type === "table") {
       const cols = Array.isArray(v.fieldsJson.columns) ? (v.fieldsJson.columns as string[]) : [];
@@ -376,8 +353,13 @@ export default function ReportView({ present, onPresentChange }: Props) {
         : <p className="muted">{th.visualTablePreview}</p>;
     }
     if (v.type === "slicer") {
-      const field = typeof v.fieldsJson.field === "string" ? v.fieldsJson.field : th.reportZoneField;
-      return <p className="muted">{field}</p>;
+      return (
+        <ReportSlicerVisual
+          visual={v}
+          selected={slicerSel[v.id] ?? []}
+          onChange={(vals) => setSlicerSel((prev) => ({ ...prev, [v.id]: vals }))}
+        />
+      );
     }
     return <p className="muted">{th.visualTypes[v.type]}</p>;
   };

@@ -163,20 +163,40 @@ export function ReportInspector({
     }
   }
 
-  function addField(zone: ReportFieldZone, column: string, multi: boolean) {
+  function addField(zone: ReportFieldZone, column: string, multi: boolean, tableId?: string) {
     if (!visual) return;
     const cur = readList(fields, zone);
     if (cur.includes(column)) return;
     const list = multi ? [...cur, column] : [column];
     const nextFields = writeList(fields, zone, list, multi);
-    if (!nextFields.table && tables[0]) nextFields.table = tables[0].id;
+    if (tableId) nextFields.table = tableId;
+    else if (!nextFields.table && tables[0]) nextFields.table = tables[0].id;
+    if (tableId) {
+      const meta = { ...((nextFields.meta as Record<string, unknown>) ?? {}) };
+      meta[`${zone}:${column}`] = { ...((meta[`${zone}:${column}`] as object) ?? {}), tableId };
+      nextFields.meta = meta;
+    }
     void patch({ fieldsJson: nextFields });
   }
 
   function removeField(zone: ReportFieldZone, column: string, multi: boolean) {
     if (!visual) return;
     const list = readList(fields, zone).filter((c) => c !== column);
-    void patch({ fieldsJson: writeList(fields, zone, list, multi) });
+    const next = writeList(fields, zone, list, multi);
+    const meta = { ...((next.meta as Record<string, unknown>) ?? {}) };
+    delete meta[`${zone}:${column}`];
+    if (Object.keys(meta).length) next.meta = meta;
+    else delete next.meta;
+    void patch({ fieldsJson: next });
+    setMenu(null);
+  }
+
+  function setChipMeta(zone: ReportFieldZone, column: string, patchMeta: Record<string, unknown>) {
+    if (!visual) return;
+    const meta = { ...((fields.meta as Record<string, unknown>) ?? {}) };
+    const key = `${zone}:${column}`;
+    meta[key] = { ...((meta[key] as object) ?? {}), ...patchMeta };
+    void patch({ fieldsJson: { ...fields, meta } });
     setMenu(null);
   }
 
@@ -184,7 +204,7 @@ export function ReportInspector({
     e.preventDefault();
     const hit = parseDrag(e.dataTransfer.getData(FIELD_MIME) || e.dataTransfer.getData("text/plain"));
     if (!hit) return;
-    addField(zone.id, hit.column, zone.multi);
+    addField(zone.id, hit.column, zone.multi, hit.tableId);
   }
 
   function setFormat(key: string, value: unknown) {
@@ -287,6 +307,27 @@ export function ReportInspector({
                                 </button>
                                 {menu?.zone === z.id && menu.field === c && (
                                   <span className="report-chip-menu" role="menu">
+                                    {(z.id === "rows" || z.id === "cols" || z.id === "x") && (
+                                      <>
+                                        <button type="button" role="menuitem" onClick={() => setChipMeta(z.id, c, { bucket: "day" })}>{th.reportBucketDay}</button>
+                                        <button type="button" role="menuitem" onClick={() => setChipMeta(z.id, c, { bucket: "week" })}>{th.reportBucketWeek}</button>
+                                        <button type="button" role="menuitem" onClick={() => setChipMeta(z.id, c, { bucket: "month" })}>{th.reportBucketMonth}</button>
+                                        <button type="button" role="menuitem" onClick={() => setChipMeta(z.id, c, { bucket: "quarter" })}>{th.reportBucketQuarter}</button>
+                                        <button type="button" role="menuitem" onClick={() => setChipMeta(z.id, c, { bucket: "year" })}>{th.reportBucketYear}</button>
+                                        <button type="button" role="menuitem" onClick={() => setChipMeta(z.id, c, { bucket: "" })}>{th.reportBucketNone}</button>
+                                      </>
+                                    )}
+                                    {(z.id === "values" || z.id === "measure" || z.id === "y") && (
+                                      <>
+                                        <button type="button" role="menuitem" onClick={() => setChipMeta(z.id, c, { agg: "count" })}>{th.reportAggCount}</button>
+                                        <button type="button" role="menuitem" onClick={() => setChipMeta(z.id, c, { agg: "sum" })}>{th.reportAggSum}</button>
+                                        <button type="button" role="menuitem" onClick={() => setChipMeta(z.id, c, { agg: "avg" })}>{th.reportAggAvg}</button>
+                                        <button type="button" role="menuitem" onClick={() => setChipMeta(z.id, c, { showAs: "" })}>{th.reportShowAsNumber}</button>
+                                        <button type="button" role="menuitem" onClick={() => setChipMeta(z.id, c, { showAs: "pct_grand" })}>{th.reportShowAsPctGrand}</button>
+                                        <button type="button" role="menuitem" onClick={() => setChipMeta(z.id, c, { showAs: "pct_row" })}>{th.reportShowAsPctRow}</button>
+                                        <button type="button" role="menuitem" onClick={() => setChipMeta(z.id, c, { showAs: "pct_col" })}>{th.reportShowAsPctCol}</button>
+                                      </>
+                                    )}
                                     <button type="button" role="menuitem" onClick={() => removeField(z.id, c, z.multi)}>
                                       {th.reportRemoveField}
                                     </button>
@@ -493,7 +534,7 @@ export function ReportInspector({
                               onClick={() => {
                                 if (!visual) return;
                                 const z = zones[0];
-                                if (z) addField(z.id, c.name, z.multi);
+                                if (z) addField(z.id, c.name, z.multi, t.id);
                               }}
                             >
                               <span>{c.name}</span>

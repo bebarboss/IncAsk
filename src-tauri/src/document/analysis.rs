@@ -863,10 +863,10 @@ fn classify_stub(def: &AnalysisDef, text: &str, group: &str, taxonomy: &[TaxHit]
 }
 
 fn json_string(v: &Value, key: &str) -> Option<String> {
-    v.get(key).and_then(|x| match x {
-        Value::String(s) => Some(s.clone()),
-        Value::Null => Some(String::new()),
-        other => Some(other.to_string()),
+    v.get(key).map(|x| match x {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
     })
 }
 

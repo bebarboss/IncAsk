@@ -477,7 +477,7 @@ mod tests {
             Box::pin(async move {
                 assert!(system.contains("ห้ามใส่ชื่อคน"));
                 assert!(user.contains("เน็ตหลุด"));
-                Ok(Completion { content: r#"{"summary":"ส่วนใหญ่หลุดตอนกลางคืน","symptoms":"- หลุดเป็นช่วง","root_cause":"ข้อมูลไม่พอ","resolution":"- รีสตาร์ท","prevention":"- ตรวจสาย"}"#.into(), prompt_tokens: 900, completion_tokens: 120, cost: Some(0.002) })
+                Ok(Completion { content: r#"{"summary":"ส่วนใหญ่หลุดตอนกลางคืน","symptoms":"- หลุดเป็นช่วง","root_cause":"ข้อมูลไม่พอ","resolution":"- รีสตาร์ท","prevention":"- ตรวจสาย"}"#.into(), prompt_tokens: 900, completion_tokens: 120, cost: Some(0.002), tool_calls: vec![], raw_tool_calls: None })
             })
         });
         let seen = Arc::new(AtomicUsize::new(0));

@@ -59,6 +59,8 @@ import type {
   ReportVisual,
   ReportVisualInput,
   ReportVisualPatch,
+  PivotQueryV2,
+  PivotV2Result,
   DocChatResult,
   AnalysisRunProgress,
 } from "./types";
@@ -226,6 +228,7 @@ export interface Backend {
   createVisual(input: ReportVisualInput): Promise<ReportVisual>;
   updateVisual(id: string, patch: ReportVisualPatch): Promise<ReportVisual>;
   deleteVisual(id: string): Promise<void>;
+  pivotQueryV2(query: PivotQueryV2): Promise<PivotV2Result>;
   modelChat(message: string, history?: { role: "user" | "assistant"; text: string }[]): Promise<DocChatResult>;
   reportChat(message: string, history?: { role: "user" | "assistant"; text: string }[]): Promise<DocChatResult>;
   runAnalysis(tableId: string, newRowsOnly?: boolean): Promise<AnalysisRunProgress>;
@@ -395,6 +398,7 @@ function createTauriBackend(): Backend {
     createVisual: (input) => call("create_visual", { input }),
     updateVisual: (id, patch) => call("update_visual", { id, patch }),
     deleteVisual: (id) => call("delete_visual", { id }),
+    pivotQueryV2: (query) => call("pivot_query_v2", { query }),
     modelChat: (message, history) => call("model_chat", { message, history: history ?? [] }),
     reportChat: (message, history) => call("report_chat", { message, history: history ?? [] }),
     runAnalysis: (tableId, newRowsOnly) => call("run_analysis", { tableId, newRowsOnly: !!newRowsOnly }),

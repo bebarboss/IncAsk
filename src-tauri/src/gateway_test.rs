@@ -35,6 +35,8 @@ pub async fn test_model(chat_url: &str, model: &str, key: &str) -> TestResult {
         max_tokens: Some(2048),
         json_mode: false,
         timeout: Duration::from_secs(90),
+        tools: None,
+        tool_choice: None,
     };
     let t = Instant::now();
     let r = llm::complete(&req).await;

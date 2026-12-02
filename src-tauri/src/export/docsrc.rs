@@ -117,6 +117,7 @@ pub fn export_html(conn: &Connection, scope: &Scope, project: (&str, &str), temp
         categories: &'a [String],
         source_headers: &'a [String],
         views: Vec<serde_json::Value>,
+        #[allow(clippy::type_complexity)]
         tickets: Vec<(String, String, String, String, String, Vec<String>, Option<f64>, String, Option<Vec<String>>, Option<String>, Vec<String>, Option<String>)>,
     }
     let payload = Payload {

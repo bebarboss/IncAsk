@@ -23,6 +23,7 @@ import type {
   RecentItem,
   RecoverableFile,
   ReportPage,
+  PivotQueryV2,
   ReportVisual,
   ReportVisualInput,
   ReportVisualPatch,
@@ -33,6 +34,7 @@ import type {
   TicketRow,
 } from "./types";
 import { chartsJs, drillJs, fieldValuesJs, pivotJs } from "./pivotjs";
+import { pivotRowsLocal } from "./reportPivot";
 import type { SavedView } from "./types";
 import { DEFAULT_GATEWAY_URL, MODEL_IDS, PROJECT_COLORS, SERVICE_COLORS } from "./gateway";
 
@@ -391,7 +393,7 @@ export function createMockBackend(): Backend {
       y: 40,
       w: 520,
       h: 320,
-      fieldsJson: { rows: ["เซอร์วิส"], values: ["count"] },
+      fieldsJson: { table: "t_incidents", rows: ["เซอร์วิส"], values: ["count"] },
       formatJson: { heat: true },
     },
     {
@@ -403,8 +405,20 @@ export function createMockBackend(): Backend {
       y: 40,
       w: 360,
       h: 320,
-      fieldsJson: { legend: "หัวข้อหลัก", table: "t_analysis" },
+      fieldsJson: { table: "t_analysis", legend: "หัวข้อหลัก", values: ["count"] },
       formatJson: {},
+    },
+    {
+      id: "vis-slicer",
+      pageId: "pg-summary",
+      type: "slicer",
+      title: "เซอร์วิส",
+      x: 40,
+      y: 200,
+      w: 200,
+      h: 200,
+      fieldsJson: { table: "t_incidents", field: "เซอร์วิส" },
+      formatJson: { slicerMode: "list" },
     },
     {
       id: "vis-4",
@@ -1389,6 +1403,14 @@ export function createMockBackend(): Backend {
     deleteVisual: async (id) => {
       await wait(50);
       reportVisuals = reportVisuals.filter((v) => v.id !== id);
+    },
+    pivotQueryV2: async (query: PivotQueryV2) => {
+      await wait(40);
+      const rows = allRows(query.tableId);
+      if (!rows.length && !docTables.some((t) => t.id === query.tableId)) {
+        throw { code: "not_found", message: "ไม่พบตาราง" };
+      }
+      return pivotRowsLocal(rows, query);
     },
     modelChat: async (message) => {
       await wait(280);

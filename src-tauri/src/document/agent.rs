@@ -1,14 +1,17 @@
 //! Model and report chat tools (SPEC_v2 §4.3, §6.1, §9).
 //! Tool definitions are JSON. `execute_tool` is the only way a tool runs.
 //! Costly tools (create / update / run analysis, summarize) return a confirm card
-//! until `confirmed` is set. This step does not call the Gateway.
+//! until `confirmed` is set. With a Gateway key, `chat_turn_llm` uses tool calling;
+//! without a key (or on failure) it falls back to the keyword planner.
 
 use super::{analysis, model, report, tables};
 use crate::errors::{AppError, AppResult};
+use crate::llm::{self, ChatMessage};
 use crate::redact::redact;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::time::Duration;
 
 const COSTLY: &[&str] = &["create_analysis", "update_analysis", "run_analysis", "summarize_category"];
 
@@ -345,24 +348,7 @@ fn is_yes(message: &str) -> bool {
     matches!(message.trim(), "ยืนยัน" | "ยืนยันและเริ่ม" | "ตกลง" | "เริ่ม" | "ok" | "confirm")
 }
 
-pub fn chat_turn(conn: &Connection, scope: &str, message: &str, model_name: &str) -> AppResult<DocChatResult> {
-    let _ = model_name;
-    if scope != "model" && scope != "report" {
-        return Err(AppError::new("bad_scope", "ขอบเขตแชทต้องเป็น model หรือ report"));
-    }
-    let message = message.trim();
-    if message.is_empty() {
-        return Err(AppError::new("empty", "พิมพ์คำสั่งก่อน"));
-    }
-    insert_msg(conn, scope, "user", message, None)?;
-    let planned = if is_yes(message) {
-        match last_pending(conn, scope)? {
-            Some(p) => vec![Planned::Run(p)],
-            None => vec![Planned::Say("ยังไม่มีงานที่รอการยืนยัน".into())],
-        }
-    } else {
-        plan(conn, scope, message)?
-    };
+fn apply_planned(conn: &Connection, scope: &str, planned: Vec<Planned>) -> AppResult<(Vec<ChatTurnPart>, Option<Value>)> {
     let mut parts = Vec::new();
     let mut pending = None;
     for step in planned {
@@ -395,12 +381,185 @@ pub fn chat_turn(conn: &Connection, scope: &str, message: &str, model_name: &str
     if parts.is_empty() {
         parts.push(ChatTurnPart { kind: "text".into(), text: Some("ยังทำรายการนั้นจากแชทไม่ได้".into()), tool: None, confirm: None });
     }
+    Ok((parts, pending))
+}
+
+fn finish_turn(conn: &Connection, scope: &str, message: &str, parts: Vec<ChatTurnPart>, pending: Option<Value>, tokens_in: i64, tokens_out: i64) -> AppResult<DocChatResult> {
     let actions = json!({"pending": pending, "tools": parts.iter().filter_map(|p| p.tool.as_ref().map(|t| t.name.clone())).collect::<Vec<_>>()});
     let text = parts.iter().filter_map(|p| p.text.clone()).collect::<Vec<_>>().join("\n");
     insert_msg(conn, scope, "assistant", &text, Some(&actions.to_string()))?;
-    let tokens_in = (message.chars().count() as i64 + 3) / 4;
-    let tokens_out = (text.chars().count() as i64 + 3) / 4;
-    Ok(DocChatResult { parts, tokens_in, tokens_out })
+    Ok(DocChatResult {
+        parts,
+        tokens_in: if tokens_in > 0 { tokens_in } else { (message.chars().count() as i64 + 3) / 4 },
+        tokens_out: if tokens_out > 0 { tokens_out } else { (text.chars().count() as i64 + 3) / 4 },
+    })
+}
+
+/// Keyword planner (offline / no key). Prefer `chat_turn_llm` when a Gateway key is available.
+pub fn chat_turn(conn: &Connection, scope: &str, message: &str, model_name: &str) -> AppResult<DocChatResult> {
+    let _ = model_name;
+    if scope != "model" && scope != "report" {
+        return Err(AppError::new("bad_scope", "ขอบเขตแชทต้องเป็น model หรือ report"));
+    }
+    let message = message.trim();
+    if message.is_empty() {
+        return Err(AppError::new("empty", "พิมพ์คำสั่งก่อน"));
+    }
+    insert_msg(conn, scope, "user", message, None)?;
+    let planned = if is_yes(message) {
+        match last_pending(conn, scope)? {
+            Some(p) => vec![Planned::Run(p)],
+            None => vec![Planned::Say("ยังไม่มีงานที่รอการยืนยัน".into())],
+        }
+    } else {
+        plan(conn, scope, message)?
+    };
+    let (parts, pending) = apply_planned(conn, scope, planned)?;
+    finish_turn(conn, scope, message, parts, pending, 0, 0)
+}
+
+fn schema_brief(conn: &Connection, scope: &str) -> AppResult<String> {
+    let mut lines = Vec::new();
+    for t in model::list_tables(conn)? {
+        let cols: Vec<_> = t.columns.iter().map(|c| c.name.as_str()).take(12).collect();
+        lines.push(format!("{} [{}] id={} cols={}", t.name, t.kind, t.id, cols.join(",")));
+    }
+    if scope == "report" {
+        for p in report::list_pages(conn)? {
+            let n = report::list_visuals(conn, &p.id)?.len();
+            lines.push(format!("page {} id={} visuals={n}", p.name, p.id));
+        }
+    }
+    Ok(lines.join("\n"))
+}
+
+/// Gateway tool-calling turn. Falls back to the keyword planner when the call fails.
+pub async fn chat_turn_llm(
+    conn: &Connection,
+    scope: &str,
+    message: &str,
+    model_name: &str,
+    chat_url: &str,
+    api_key: &str,
+) -> AppResult<DocChatResult> {
+    if scope != "model" && scope != "report" {
+        return Err(AppError::new("bad_scope", "ขอบเขตแชทต้องเป็น model หรือ report"));
+    }
+    let message = message.trim();
+    if message.is_empty() {
+        return Err(AppError::new("empty", "พิมพ์คำสั่งก่อน"));
+    }
+    insert_msg(conn, scope, "user", message, None)?;
+
+    if is_yes(message) {
+        let planned = match last_pending(conn, scope)? {
+            Some(p) => vec![Planned::Run(p)],
+            None => vec![Planned::Say("ยังไม่มีงานที่รอการยืนยัน".into())],
+        };
+        let (parts, pending) = apply_planned(conn, scope, planned)?;
+        return finish_turn(conn, scope, message, parts, pending, 0, 0);
+    }
+
+    let tools = tool_definitions(scope)?;
+    let brief = schema_brief(conn, scope).unwrap_or_default();
+    let system = if scope == "model" {
+        format!(
+            "คุณเป็นผู้ช่วยออกแบบโมเดลข้อมูลใน IncAsk ตอบเป็นภาษาไทยสั้นๆ \
+ใช้เฉพาะ tool ที่ให้มา ห้ามสร้างคำสั่งนอกรายการ เห็นแค่ schema ด้านล่าง (ไม่ใช่ข้อมูลเต็ม):\n{brief}"
+        )
+    } else {
+        format!(
+            "คุณเป็นผู้ช่วยจัดหน้ารายงานใน IncAsk ตอบเป็นภาษาไทยสั้นๆ \
+ใช้เฉพาะ tool ที่ให้มา ห้ามสร้างคำสั่งนอกรายการ schema:\n{brief}"
+        )
+    };
+
+    let mut messages = vec![ChatMessage::new("system", system), ChatMessage::new("user", message)];
+    let mut parts = Vec::new();
+    let mut pending = None;
+    let mut tokens_in: i64 = 0;
+    let mut tokens_out: i64 = 0;
+
+    for _round in 0..4 {
+        let completion = match llm::complete(&llm::Request {
+            url: chat_url,
+            key: api_key,
+            model: model_name,
+            messages: &messages,
+            max_tokens: Some(2048),
+            json_mode: false,
+            timeout: Duration::from_secs(90),
+            tools: Some(&tools),
+            tool_choice: Some("auto"),
+        })
+        .await
+        {
+            Ok(c) => c,
+            Err(_) => {
+                // Drop the user row we just inserted? Keep it — planner continues after the same user msg.
+                // Re-plan without inserting user again: undo by planning on existing message.
+                let planned = plan(conn, scope, message)?;
+                let (p, pend) = apply_planned(conn, scope, planned)?;
+                return finish_turn(conn, scope, message, p, pend, 0, 0);
+            }
+        };
+        tokens_in += completion.prompt_tokens as i64;
+        tokens_out += completion.completion_tokens as i64;
+
+        if completion.tool_calls.is_empty() {
+            let text = completion.content.trim();
+            if !text.is_empty() {
+                parts.push(ChatTurnPart { kind: "text".into(), text: Some(clip(&redact(text), 4000)), tool: None, confirm: None });
+            }
+            break;
+        }
+
+        messages.push(ChatMessage {
+            role: "assistant".into(),
+            content: if completion.content.is_empty() { None } else { Some(completion.content.clone()) },
+            tool_calls: completion.raw_tool_calls.clone(),
+            tool_call_id: None,
+            name: None,
+        });
+
+        for tc in &completion.tool_calls {
+            let args: Value = serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
+            let confirmed = !is_costly(&tc.name);
+            match execute_tool(conn, scope, &tc.name, &args, confirmed)? {
+                ToolOutput::Confirm(card) => {
+                    pending = Some(json!({"name": tc.name, "args": args, "confirmed": true}));
+                    parts.push(ChatTurnPart { kind: "text".into(), text: Some(card.detail.clone()), tool: None, confirm: None });
+                    parts.push(ChatTurnPart { kind: "confirm".into(), text: None, tool: None, confirm: Some(card) });
+                    messages.push(ChatMessage::tool_result(&tc.id, &tc.name, "needs_user_confirm"));
+                }
+                ToolOutput::Done(value) => {
+                    let text = outcome_text(&tc.name, &value);
+                    parts.push(ChatTurnPart {
+                        kind: "tool".into(),
+                        text: None,
+                        tool: Some(ChatToolCall { name: tc.name.clone(), args: compact(&value) }),
+                        confirm: None,
+                    });
+                    parts.push(ChatTurnPart { kind: "text".into(), text: Some(text.clone()), tool: None, confirm: None });
+                    let payload = redact(&value.to_string());
+                    messages.push(ChatMessage::tool_result(&tc.id, &tc.name, clip(&payload, 2000)));
+                }
+            }
+            if pending.is_some() {
+                break;
+            }
+        }
+        if pending.is_some() {
+            break;
+        }
+    }
+
+    if parts.is_empty() {
+        let planned = plan(conn, scope, message)?;
+        let (p, pend) = apply_planned(conn, scope, planned)?;
+        return finish_turn(conn, scope, message, p, pend, tokens_in, tokens_out);
+    }
+    finish_turn(conn, scope, message, parts, pending, tokens_in, tokens_out)
 }
 
 enum Planned {

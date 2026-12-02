@@ -102,7 +102,7 @@ fn import_tickets(legacy: &Connection, dest: &Connection) -> AppResult<(i64, Str
     }
     let parsed = parsed("legacy-tickets", &headers, &data);
     let spec = spec("ทิกเก็ต", "imported", Some("เลขทิกเก็ต"), &headers, |name| {
-        if name == "วันที่" { "date" } else if name == "เดือน" { "text" } else { "text" }
+        if name == "วันที่" { "date" } else { "text" }
     });
     let batch = model::import_parsed(dest, &spec, &parsed)?;
     let phys = model::quote_ident(&model::physical_name(&batch.table.id)?);

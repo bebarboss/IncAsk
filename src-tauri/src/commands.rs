@@ -1301,17 +1301,35 @@ pub struct ChatIn {
 }
 
 #[tauri::command]
-pub fn model_chat(state: S<'_>, message: String, history: Option<Vec<ChatIn>>) -> AppResult<crate::document::agent::DocChatResult> {
+pub async fn model_chat(app: AppHandle, message: String, history: Option<Vec<ChatIn>>) -> AppResult<crate::document::agent::DocChatResult> {
     let _ = history;
-    let model = state.settings.lock().chat_model.clone();
-    doc_write(&state, |c| crate::document::agent::chat_turn(c, "model", &message, &model))
+    doc_chat(app, "model", message).await
 }
 
 #[tauri::command]
-pub fn report_chat(state: S<'_>, message: String, history: Option<Vec<ChatIn>>) -> AppResult<crate::document::agent::DocChatResult> {
+pub async fn report_chat(app: AppHandle, message: String, history: Option<Vec<ChatIn>>) -> AppResult<crate::document::agent::DocChatResult> {
     let _ = history;
-    let model = state.settings.lock().chat_model.clone();
-    doc_write(&state, |c| crate::document::agent::chat_turn(c, "report", &message, &model))
+    doc_chat(app, "report", message).await
+}
+
+async fn doc_chat(app: AppHandle, scope: &str, message: String) -> AppResult<crate::document::agent::DocChatResult> {
+    let state = app.state::<AppState>();
+    let (model, url) = {
+        let s = state.settings.lock();
+        (s.chat_model.clone(), s.chat_url())
+    };
+    let key = crate::secrets::get_key()?.filter(|k| !k.trim().is_empty());
+    let Some(key) = key else {
+        return doc_write(&state, |c| crate::document::agent::chat_turn(c, scope, &message, &model));
+    };
+    let scope = scope.to_string();
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| AppError::new("runtime", e.to_string()))?;
+        doc_write(&state, |c| rt.block_on(crate::document::agent::chat_turn_llm(c, &scope, &message, &model, &url, &key)))
+    })
+    .await
+    .map_err(|e| AppError::new("join", e.to_string()))?
 }
 
 #[derive(serde::Serialize)]

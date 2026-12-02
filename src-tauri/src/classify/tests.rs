@@ -80,7 +80,7 @@ fn fake_llm(calls: Arc<AtomicU32>, fail_429_first: u32) -> LlmFn {
                 }
                 results.push(r);
             }
-            Ok(Completion { content: serde_json::json!({ "results": results }).to_string(), prompt_tokens: 100, completion_tokens: 10, cost: Some(0.001) })
+            Ok(Completion { content: serde_json::json!({ "results": results }).to_string(), prompt_tokens: 100, completion_tokens: 10, cost: Some(0.001), tool_calls: vec![], raw_tool_calls: None })
         })
     })
 }

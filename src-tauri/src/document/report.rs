@@ -334,15 +334,11 @@ pub fn delete_visual(conn: &Connection, id: &str) -> AppResult<()> {
 }
 
 pub fn update_visual_fields(conn: &Connection, id: &str, fields: &Value) -> AppResult<ReportVisual> {
-    let mut patch = ReportVisualPatch::default();
-    patch.fields_json = Some(fields.clone());
-    update_visual(conn, id, &patch)
+    update_visual(conn, id, &ReportVisualPatch { fields_json: Some(fields.clone()), ..ReportVisualPatch::default() })
 }
 
 pub fn update_visual_format(conn: &Connection, id: &str, format: &Value) -> AppResult<ReportVisual> {
-    let mut patch = ReportVisualPatch::default();
-    patch.format_json = Some(format.clone());
-    update_visual(conn, id, &patch)
+    update_visual(conn, id, &ReportVisualPatch { format_json: Some(format.clone()), ..ReportVisualPatch::default() })
 }
 
 pub fn move_resize_visual(conn: &Connection, id: &str, x: f64, y: f64, w: f64, h: f64) -> AppResult<ReportVisual> {
@@ -672,11 +668,12 @@ fn time_bucket(bucket: &str) -> bool {
 }
 
 fn sort_keys(keys: &mut [Key], dims: &[DimExpr]) {
+    let n = dims.len();
     keys.sort_by(|a, b| {
-        for (i, dim) in dims.iter().enumerate() {
+        for i in 0..n {
             let av = a.get(i).map(String::as_str).unwrap_or("");
             let bv = b.get(i).map(String::as_str).unwrap_or("");
-            let ord = if time_bucket(&dim.bucket) { av.cmp(bv) } else { av.cmp(bv) };
+            let ord = av.cmp(bv);
             if ord != std::cmp::Ordering::Equal {
                 return ord;
             }
@@ -689,6 +686,7 @@ fn lookup(cells: &BTreeMap<(Key, Key), Vec<f64>>, row: &[String], col: &[String]
     cells.get(&(row.to_vec(), col.to_vec())).cloned().unwrap_or_else(|| vec![0.0; n])
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_tree(
     full: &[Key],
     prefix: &[String],

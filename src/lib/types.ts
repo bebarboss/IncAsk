@@ -762,6 +762,58 @@ export interface ReportDrillInfo {
   tickets: { id: string; date: string; text: string }[];
 }
 
+/** Document pivot (report canvas) — mirrors Rust `document::report::Pivot*` */
+export interface PivotDimV2 {
+  column: string;
+  tableId?: string | null;
+  /** day | week | month | quarter | year */
+  bucket?: string | null;
+}
+
+export interface PivotMeasureV2 {
+  column: string;
+  agg: string;
+  showAs?: string;
+  tableId?: string | null;
+}
+
+export interface PivotFilterV2 {
+  column: string;
+  tableId?: string | null;
+  values: string[];
+}
+
+export interface PivotQueryV2 {
+  tableId: string;
+  rows: PivotDimV2[];
+  cols: PivotDimV2[];
+  values: PivotMeasureV2[];
+  filters: PivotFilterV2[];
+}
+
+export interface PivotNodeV2 {
+  key: string;
+  values: number[];
+  totals: number[];
+  children: PivotNodeV2[];
+}
+
+export interface PivotV2Result {
+  colKeys: string[][];
+  measures: string[];
+  rows: PivotNodeV2[];
+  colTotals: number[][];
+  grand: number[];
+}
+
+/** Optional per-chip options stored in fieldsJson.meta as `{ "rows:วันที่": { bucket: "month" } }` */
+export interface ReportFieldMeta {
+  bucket?: string;
+  agg?: string;
+  showAs?: string;
+  tableId?: string;
+}
+
 // ------------------------------------------------------------------ v2 agent chat (model + report)
 
 export interface ChatToolCall {
