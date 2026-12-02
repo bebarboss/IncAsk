@@ -209,7 +209,6 @@ export function createModelStore() {
       active: true,
     });
     if (which === "noc") return;
-    // Analysis box = AI outputs only; join back by dragging a relationship (no copied source cols).
     add({
       name: "จัดหมวด",
       kind: "analysis",
@@ -218,8 +217,18 @@ export function createModelStore() {
       pendingRows: 84,
       boxX: 400,
       boxY: 340,
-      columns: [col("หัวข้อหลัก", "text", 0), col("หัวข้อย่อย", "text", 1), col("ความมั่นใจ", "number", 2)],
+      columns: [
+        col("เลขอินซิเดนต์", "text", 0),
+        col("วันที่แจ้ง", "date", 1),
+        col("เซอร์วิส", "text", 2),
+        col("หัวข้อหลัก", "text", 3),
+        col("หัวข้อย่อย", "text", 4),
+        col("ความมั่นใจ", "number", 5),
+      ],
       values: {
+        "เลขอินซิเดนต์": ["INC0102341", "INC0102342", "INC0102343", "INC0102344"],
+        "วันที่แจ้ง": ["2026-10-01", "2026-10-01", "2026-10-02", "2026-10-02"],
+        "เซอร์วิส": tixSvc.slice(0, 4),
         "หัวข้อหลัก": ["การเชื่อมต่อ", "คุณภาพภาพ", "บิลและค่าบริการ", "ความเร็ว"],
         "หัวข้อย่อย": ["เน็ตหลุด", "ภาพกระตุก", "ยอดบิลผิด", "Wi-Fi ช้า"],
         "ความมั่นใจ": ["0.91", "0.84", "0.77", "0.66"],

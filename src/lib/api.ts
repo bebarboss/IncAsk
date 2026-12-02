@@ -59,8 +59,13 @@ import type {
   ReportVisual,
   ReportVisualInput,
   ReportVisualPatch,
+  PivotQueryV2,
+  PivotV2Result,
   DocChatResult,
   AnalysisRunProgress,
+  AnalysisRunOutcome,
+  AnalysisDraft,
+  AnalysisDefJson,
 } from "./types";
 import { createMockBackend } from "./mock";
 
@@ -69,6 +74,8 @@ export interface EventMap {
   "update-progress": UpdateProgress;
   "classify://progress": ClassifyProgress;
   "insight://progress": import("./types").InsightProgress;
+  /** v2 Analysis run (Gateway batches): running … then the final done/failed/cancelled */
+  "analysis://progress": AnalysisRunProgress;
   /** a .incask double-clicked while IncAsk was already open */
   "open-incask": string;
 }
@@ -226,9 +233,15 @@ export interface Backend {
   createVisual(input: ReportVisualInput): Promise<ReportVisual>;
   updateVisual(id: string, patch: ReportVisualPatch): Promise<ReportVisual>;
   deleteVisual(id: string): Promise<void>;
+  pivotQueryV2(query: PivotQueryV2): Promise<PivotV2Result>;
   modelChat(message: string, history?: { role: "user" | "assistant"; text: string }[]): Promise<DocChatResult>;
   reportChat(message: string, history?: { role: "user" | "assistant"; text: string }[]): Promise<DocChatResult>;
-  runAnalysis(tableId: string, newRowsOnly?: boolean): Promise<AnalysisRunProgress>;
+  runAnalysis(tableId: string, newRowsOnly?: boolean): Promise<AnalysisRunOutcome>;
+  cancelAnalysis(): Promise<void>;
+  /** settings window: stored definition, or defaults for a new analysis on `source` */
+  analysisDraft(tableId?: string | null, source?: string | null): Promise<AnalysisDraft>;
+  /** create (no tableId) or update; returns the analysis table id */
+  saveAnalysis(input: { tableId: string | null; name: string; def: AnalysisDefJson; instruction: string }): Promise<string>;
   /** Convert a v0.6 project sqlite (by id or path) into a new `.incask` at dest */
   importLegacyProject(opts: { projectId?: string | null; path?: string | null; dest: string }): Promise<{
     path: string;
@@ -395,9 +408,13 @@ function createTauriBackend(): Backend {
     createVisual: (input) => call("create_visual", { input }),
     updateVisual: (id, patch) => call("update_visual", { id, patch }),
     deleteVisual: (id) => call("delete_visual", { id }),
+    pivotQueryV2: (query) => call("pivot_query_v2", { query }),
     modelChat: (message, history) => call("model_chat", { message, history: history ?? [] }),
     reportChat: (message, history) => call("report_chat", { message, history: history ?? [] }),
     runAnalysis: (tableId, newRowsOnly) => call("run_analysis", { tableId, newRowsOnly: !!newRowsOnly }),
+    cancelAnalysis: () => call("cancel_analysis"),
+    analysisDraft: (tableId, source) => call("analysis_draft", { tableId: tableId ?? null, source: source ?? null }),
+    saveAnalysis: (input) => call("save_analysis", { tableId: input.tableId, name: input.name, def: input.def, instruction: input.instruction }),
     importLegacyProject: (opts) =>
       call("import_legacy_project", {
         projectId: opts.projectId ?? null,

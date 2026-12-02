@@ -6,6 +6,8 @@ import type { Backend, DrillCell, EventMap, EventName } from "./api";
 import { createModelStore } from "./mockModel";
 import type {
   AnalysisRunProgress,
+  AnalysisDraft,
+  DocColumn,
   ClassifyProgress,
   DocChatResult,
   DocTableDescribe,
@@ -23,6 +25,7 @@ import type {
   RecentItem,
   RecoverableFile,
   ReportPage,
+  PivotQueryV2,
   ReportVisual,
   ReportVisualInput,
   ReportVisualPatch,
@@ -33,8 +36,11 @@ import type {
   TicketRow,
 } from "./types";
 import { chartsJs, drillJs, fieldValuesJs, pivotJs } from "./pivotjs";
+import { pivotRowsLocal } from "./reportPivot";
 import type { SavedView } from "./types";
 import { DEFAULT_GATEWAY_URL, MODEL_IDS, PROJECT_COLORS, SERVICE_COLORS } from "./gateway";
+
+let mockAnalysisCancel = false;
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** C01, C02 … in table order, like taxonomy.rs */
@@ -348,11 +354,17 @@ export function createMockBackend(): Backend {
       rowCount: 1284,
       box: { x: 200, y: 360, w: 260, h: 240 },
       columns: [
+        { name: "เลขอินซิเดนต์", kind: "text" },
+        { name: "วันที่แจ้ง", kind: "date" },
+        { name: "เซอร์วิส", kind: "text" },
         { name: "หัวข้อหลัก", kind: "text" },
         { name: "หัวข้อย่อย", kind: "text" },
         { name: "ความมั่นใจ", kind: "number" },
       ],
       rows: PREVIEW_ROWS.map((_, i) => ({
+        "เลขอินซิเดนต์": `INC${1000000 + i}`,
+        "วันที่แจ้ง": "2026-10-01",
+        "เซอร์วิส": ["Internet", "IPTV", "Mobile"][i % 3],
         "หัวข้อหลัก": ["การเชื่อมต่อ", "คุณภาพภาพ", "บิลและค่าบริการ"][i % 3],
         "หัวข้อย่อย": ["เน็ตหลุด", "ภาพกระตุก", "บิลผิด"][i % 3],
         "ความมั่นใจ": String(0.72 + (i % 5) * 0.05),
@@ -385,7 +397,7 @@ export function createMockBackend(): Backend {
       y: 40,
       w: 520,
       h: 320,
-      fieldsJson: { rows: ["เซอร์วิส"], values: ["count"] },
+      fieldsJson: { table: "t_incidents", rows: ["เซอร์วิส"], values: ["count"] },
       formatJson: { heat: true },
     },
     {
@@ -397,8 +409,20 @@ export function createMockBackend(): Backend {
       y: 40,
       w: 360,
       h: 320,
-      fieldsJson: { legend: "หัวข้อหลัก", table: "t_analysis" },
+      fieldsJson: { table: "t_analysis", legend: "หัวข้อหลัก", values: ["count"] },
       formatJson: {},
+    },
+    {
+      id: "vis-slicer",
+      pageId: "pg-summary",
+      type: "slicer",
+      title: "เซอร์วิส",
+      x: 40,
+      y: 200,
+      w: 200,
+      h: 200,
+      fieldsJson: { table: "t_incidents", field: "เซอร์วิส" },
+      formatJson: { slicerMode: "list" },
     },
     {
       id: "vis-4",
@@ -1318,16 +1342,38 @@ export function createMockBackend(): Backend {
       if (term) {
         rows = rows.filter((r) => Object.values(r).some((v) => v.toLowerCase().includes(term)));
       }
-      const cols = q.columns?.length
-        ? t.columns.filter((c) => q.columns!.includes(c.name))
-        : t.columns.filter((c) => !c.hidden);
+      // "<table>.<col>" = a column of another table (mock: joined by row position)
+      const joined = (name: string) => {
+        const other = docTables
+          .filter((x) => x.id !== t.id && name.startsWith(`${x.name}.`))
+          .sort((a, b) => b.name.length - a.name.length)[0];
+        if (!other) return null;
+        const col = name.slice(other.name.length + 1);
+        const c = other.columns.find((x) => x.name === col);
+        return c ? { other, col: c } : null;
+      };
+      const wanted = q.columns?.length ? q.columns : t.columns.filter((c) => !c.hidden).map((c) => c.name);
+      const cols: DocColumn[] = [];
+      const unlinked: string[] = [];
+      for (const name of wanted) {
+        const own = t.columns.find((c) => c.name === name);
+        if (own) cols.push(own);
+        else if (joined(name)) cols.push({ ...joined(name)!.col, name, key: false });
+        else unlinked.push(name);
+      }
       const total = rows.length;
-      const slice = rows.slice(q.offset, q.offset + q.limit).map((r) => {
+      const slice = rows.slice(q.offset, q.offset + q.limit).map((r, i) => {
         const row: Record<string, string> = {};
-        for (const c of cols) row[c.name] = r[c.name] ?? "";
+        for (const c of cols) {
+          const j = joined(c.name);
+          if (j) {
+            const otherRows = allRows(j.other.id);
+            row[c.name] = otherRows.length ? otherRows[(q.offset + i) % otherRows.length][j.col.name] ?? "" : "";
+          } else row[c.name] = r[c.name] ?? "";
+        }
         return row;
       });
-      const page: DocTablePage = { total, columns: cols, rows: slice };
+      const page: DocTablePage = { total, columns: cols, rows: slice, unlinked };
       return clone(page);
     },
     listReportPages: async () => {
@@ -1384,6 +1430,14 @@ export function createMockBackend(): Backend {
       await wait(50);
       reportVisuals = reportVisuals.filter((v) => v.id !== id);
     },
+    pivotQueryV2: async (query: PivotQueryV2) => {
+      await wait(40);
+      const rows = allRows(query.tableId);
+      if (!rows.length && !docTables.some((t) => t.id === query.tableId)) {
+        throw { code: "not_found", message: "ไม่พบตาราง" };
+      }
+      return pivotRowsLocal(rows, query);
+    },
     modelChat: async (message) => {
       await wait(280);
       const low = message.toLowerCase();
@@ -1433,36 +1487,23 @@ export function createMockBackend(): Backend {
       }
       return { parts, tokensIn: 310, tokensOut: 120 };
     },
-    runAnalysis: async (tableId, newRowsOnly) => {
+    runAnalysis: async (_tableId, newRowsOnly) => {
       await wait(100);
       const total = newRowsOnly ? 48 : 128;
       const runId = `run-${Date.now().toString(36)}`;
+      mockAnalysisCancel = false;
       let done = 0;
-      const tick = () => {
+      const tick = (): AnalysisRunProgress => {
         done = Math.min(total, done + Math.ceil(total / 8));
+        const finished = done >= total || mockAnalysisCancel;
         const prog: AnalysisRunProgress = {
           runId,
-          status: done >= total ? "done" : "running",
+          status: mockAnalysisCancel ? "cancelled" : finished ? "done" : "running",
           done,
           total,
-          message: done >= total ? "เสร็จแล้ว" : "กำลังจัดหมวด…",
+          message: finished ? `จัดหมวดแล้ว ${done} แถว (แคช 0) (mock)` : null,
         };
-        emit("classify://progress", {
-          runId,
-          projectId: "doc",
-          fileName: tableId,
-          patternName: "analysis",
-          status: done >= total ? "done" : "running",
-          total,
-          done,
-          ai: done,
-          cached: 0,
-          low: 0,
-          error: 0,
-          etaSec: done >= total ? 0 : Math.ceil((total - done) / 12),
-          concurrency: 8,
-          recent: [],
-        } as ClassifyProgress);
+        emit("analysis://progress", prog);
         return prog;
       };
       let prog = tick();
@@ -1470,7 +1511,34 @@ export function createMockBackend(): Backend {
         await wait(120);
         prog = tick();
       }
-      return clone(prog);
+      return { ...clone(prog), saved: false, session: null };
+    },
+    cancelAnalysis: async () => {
+      mockAnalysisCancel = true;
+    },
+    analysisDraft: async (tableId, source) => {
+      await wait(60);
+      const src = docTables.find((t) => t.id === source) ?? docTables.find((t) => t.kind !== "analysis") ?? docTables[0];
+      const tax = docTables.find((t) => t.id !== src?.id && t.kind !== "analysis" && t.columns.length <= 6);
+      const draft: AnalysisDraft = {
+        tableId: tableId ?? null,
+        name: tableId ? docTables.find((t) => t.id === tableId)?.name ?? "ผลจัดหมวด" : `จัดหมวด ${src?.name ?? ""}`.trim(),
+        instruction: "",
+        def: {
+          source_table: src?.id ?? "",
+          text_columns: src?.columns.filter((c) => c.kind === "text").slice(0, 2).map((c) => c.name) ?? [],
+          taxonomy: tax ? { table: tax.id, levels: tax.columns.slice(0, 2).map((c) => c.name), description: null, examples: null } : null,
+          output_columns: tax ? [...tax.columns.map((c) => c.name), "ความมั่นใจ"] : ["หมวด"],
+          carry_columns: src?.columns.filter((c) => c.key).map((c) => c.name) ?? [],
+          extra_ai_columns: [],
+          low_confidence: 0.7,
+        },
+      };
+      return clone(draft);
+    },
+    saveAnalysis: async (input) => {
+      await wait(80);
+      return input.tableId ?? `an-${Date.now().toString(36)}`;
     },
     importLegacyProject: async (opts) => {
       await wait(200);

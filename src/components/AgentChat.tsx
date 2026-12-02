@@ -9,6 +9,14 @@ import {
 import { th } from "../i18n/th";
 import { api } from "../lib/api";
 import type { ChatConfirmCard, ChatTurnPart, DocChatResult } from "../lib/types";
+import { useAnalysisRun, useAnalysisRunning } from "./AnalysisRun";
+
+/** confirm card ids `run-new:<table>` / `run-all:<table>` (see agent.rs confirm_card) */
+function runTarget(id: string): { table: string; newRowsOnly: boolean } | null {
+  const m = /^run-(new|all):(.*)$/.exec(id);
+  if (!m) return null;
+  return { table: m[2] || "t_incidents", newRowsOnly: m[1] === "new" };
+}
 
 export type AgentChatScope = "model" | "report";
 
@@ -119,6 +127,17 @@ export function AgentChat({ scope, className }: Props) {
     scrollEnd();
   }, [messages, open, pendingConfirm, scrollEnd]);
 
+  const startRun = useAnalysisRun();
+  const running = useAnalysisRunning();
+  const runFromChat = useCallback(async (table: string, newRowsOnly: boolean) => {
+    const out = await startRun(table, newRowsOnly);
+    if (!out) return;
+    setMessages((m) => [
+      ...m,
+      { id: `done-${Date.now()}`, role: "assistant", text: out.message || th.chatAnalysisDone },
+    ]);
+  }, [startRun]);
+
   const applyResult = useCallback((result: DocChatResult) => {
     const text = result.parts.filter((p) => p.type === "text" && p.text).map((p) => p.text).join("\n");
     const confirm = result.parts.find((p) => p.type === "confirm")?.confirm ?? null;
@@ -132,7 +151,14 @@ export function AgentChat({ scope, className }: Props) {
       },
     ]);
     if (confirm) setPendingConfirm(confirm);
-  }, []);
+    // a confirmed run_analysis typed in chat ("ยืนยัน") comes back as a start marker
+    const start = result.parts
+      .map((p) => (p.type === "tool" && (p.tool?.name === "run_analysis" || p.tool?.name === "create_analysis")
+        ? (p.tool.args as { startRun?: { table?: string; newRowsOnly?: boolean } } | undefined)?.startRun
+        : undefined))
+      .find(Boolean);
+    if (start) void runFromChat(start.table || "t_incidents", start.newRowsOnly !== false);
+  }, [runFromChat]);
 
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
@@ -190,26 +216,24 @@ export function AgentChat({ scope, className }: Props) {
 
   const onConfirmRun = async () => {
     if (!pendingConfirm) return;
+    const card = pendingConfirm;
     setPendingConfirm(null);
+    const target = runTarget(card.id);
+    if (!target) {
+      // create/update analysis, summarize …: the agent runs its pending tool on "ยืนยัน"
+      await sendText("ยืนยัน");
+      return;
+    }
     setBusy(true);
     try {
-      await api.runAnalysis("t_incidents", pendingConfirm.id.includes("new"));
-      setMessages((m) => [
-        ...m,
-        { id: `done-${Date.now()}`, role: "assistant", text: th.chatAnalysisDone },
-      ]);
-    } catch (e) {
-      setMessages((m) => [
-        ...m,
-        { id: `err-${Date.now()}`, role: "assistant", text: String(e) },
-      ]);
+      await runFromChat(target.table, target.newRowsOnly);
     } finally {
       setBusy(false);
     }
   };
 
   return (
-    <div className={`agent-chat ${open ? "open" : "collapsed"} ${className ?? ""}`.trim()}>
+    <div className={`agent-chat ${open ? "open" : "collapsed"} ${busy || running ? "thinking" : ""} ${className ?? ""}`.replace(/\s+/g, " ").trim()}>
       <div className="agent-chat-bar">
         <button
           type="button"

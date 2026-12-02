@@ -40,7 +40,7 @@ pub fn gateway_llm(url: String, key: String, model: String) -> LlmFn {
         Box::pin(async move {
             let messages = [ChatMessage::new("system", system), ChatMessage::new("user", user)];
             let json = !NO_JSON_MODE.lock().contains(&model);
-            let req = |json_mode| llm::Request { url: &url, key: &key, model: &model, messages: &messages, max_tokens: None, json_mode, timeout: Duration::from_secs(180) };
+            let req = |json_mode| llm::Request { url: &url, key: &key, model: &model, messages: &messages, max_tokens: None, json_mode, timeout: Duration::from_secs(180), tools: None, tool_choice: None };
             match llm::complete(&req(json)).await {
                 Err(e) if json && e.status == Some(400) => {
                     NO_JSON_MODE.lock().insert(model.clone());

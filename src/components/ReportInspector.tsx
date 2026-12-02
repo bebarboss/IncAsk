@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   BarChart3,
   ChevronDown,
@@ -14,8 +14,11 @@ import {
   X,
 } from "lucide-react";
 import { th } from "../i18n/th";
+import { ANALYSIS_DONE_EVENT } from "./AnalysisRun";
 import { api } from "../lib/api";
+import { beginFieldDrag, FIELD_DROP_EVENT, type FieldDropDetail } from "../lib/fieldDrag";
 import type {
+  DocColumnKind,
   DocTableSummary,
   ReportDrillInfo,
   ReportFieldZone,
@@ -37,7 +40,6 @@ const TYPE_ICONS: Record<ReportVisualType, typeof Table2> = {
   slicer: SlidersHorizontal,
 };
 
-const FIELD_MIME = "application/x-incask-field";
 
 type ZoneDef = { id: ReportFieldZone; label: string; multi: boolean };
 
@@ -94,12 +96,67 @@ function writeList(fields: Record<string, unknown>, zone: ReportFieldZone, list:
   return next;
 }
 
-function parseDrag(raw: string): { tableId: string; column: string } | null {
-  try {
-    const v = JSON.parse(raw) as { tableId?: string; column?: string };
-    if (v.tableId && v.column) return { tableId: v.tableId, column: v.column };
-  } catch { /* ignore */ }
-  return null;
+type Meta = Record<string, Record<string, unknown>>;
+
+function metaOf(fields: Record<string, unknown>): Meta {
+  return { ...((fields.meta as Meta | undefined) ?? {}) };
+}
+
+/** Power BI-style: where a ticked column goes, by visual type, column kind and what is filled. */
+function autoZone(type: ReportVisualType, kind: DocColumnKind, fields: Record<string, unknown>): { zone: ZoneDef; agg?: string } {
+  const zs = zonesFor(type);
+  const z = (id: ReportFieldZone) => zs.find((x) => x.id === id) ?? zs[0];
+  const empty = (id: ReportFieldZone) => readList(fields, id).length === 0;
+  const num = kind === "number";
+  switch (type) {
+    case "pivot":
+      if (num) return { zone: z("values"), agg: "sum" };
+      if (kind === "date" && !empty("rows") && empty("cols")) return { zone: z("cols") };
+      return { zone: z("rows") };
+    case "bar":
+    case "stacked_bar":
+    case "line":
+      if (empty("x") && !num) return { zone: z("x") };
+      if (num && empty("y")) return { zone: z("y"), agg: "sum" };
+      if (empty("legend") && !num) return { zone: z("legend") };
+      return { zone: z("tooltip") };
+    case "donut":
+      if (num) return { zone: z("values"), agg: "sum" };
+      if (empty("legend")) return { zone: z("legend") };
+      return { zone: z("filters") };
+    case "card":
+      return { zone: z("measure"), agg: num ? "sum" : "count" };
+    case "slicer":
+      return { zone: z("field") };
+    default:
+      return { zone: zs[0] };
+  }
+}
+
+const ALL_ZONES: ReportFieldZone[] = ["rows", "cols", "values", "filters", "x", "y", "legend", "tooltip", "measure", "compare", "field", "columns"];
+
+/**
+ * The table whose rows a visual counts = the biggest table among its fields (an Analysis table wins
+ * a tie: its rows are the classified tickets). Chips of the old base keep it in their meta.
+ */
+function rebase(fields: Record<string, unknown>, tables: DocTableSummary[]): Record<string, unknown> {
+  const meta = metaOf(fields);
+  const oldBase = typeof fields.table === "string" ? fields.table : "";
+  const used = new Set<string>();
+  for (const zone of ALL_ZONES) {
+    for (const c of readList(fields, zone)) {
+      const key = `${zone}:${c}`;
+      const tid = (meta[key]?.tableId as string | undefined) || oldBase;
+      if (tid) used.add(tid);
+      if (!meta[key]?.tableId && oldBase) meta[key] = { ...(meta[key] ?? {}), tableId: oldBase };
+    }
+  }
+  const rank = (t: DocTableSummary) => t.rowCount * 2 + (t.kind === "analysis" ? 1 : 0);
+  const best = tables.filter((t) => used.has(t.id)).sort((a, b) => rank(b) - rank(a))[0];
+  const next: Record<string, unknown> = { ...fields, meta };
+  if (best) next.table = best.id;
+  if (Object.keys(meta).length === 0) delete next.meta;
+  return next;
 }
 
 export function ReportInspector({
@@ -111,6 +168,7 @@ export function ReportInspector({
   onPatch,
   onCreateType,
   onOpenData,
+  pane = "build",
 }: {
   visual: ReportVisual | null;
   tab: "visual" | "data" | "detail";
@@ -118,8 +176,10 @@ export function ReportInspector({
   drill: ReportDrillInfo | null;
   onClearDrill: () => void;
   onPatch: (patch: ReportVisualPatch) => Promise<void>;
-  onCreateType: (type: ReportVisualType) => void;
+  onCreateType: (type: ReportVisualType, fieldsJson?: Record<string, unknown>) => void;
   onOpenData: () => void;
+  /** Power BI layout: "build" = visual types + field wells (+ details), "data" = table/column tree */
+  pane?: "build" | "data";
 }) {
   const [sub, setSub] = useState<"fields" | "format">("fields");
   const [tables, setTables] = useState<DocTableSummary[]>([]);
@@ -135,7 +195,11 @@ export function ReportInspector({
   }, [visual?.id, visual?.title]);
 
   useEffect(() => {
-    api.listDocTables().then(setTables).catch(() => setTables([]));
+    const load = () => void api.listDocTables().then(setTables).catch(() => setTables([]));
+    load();
+    // an Analysis run (from any view) adds / changes tables and row counts
+    window.addEventListener(ANALYSIS_DONE_EVENT, load);
+    return () => window.removeEventListener(ANALYSIS_DONE_EVENT, load);
   }, []);
 
   const zones = useMemo(() => (visual ? zonesFor(visual.type) : []), [visual]);
@@ -163,29 +227,93 @@ export function ReportInspector({
     }
   }
 
-  function addField(zone: ReportFieldZone, column: string, multi: boolean) {
+  function addField(zone: ReportFieldZone, column: string, multi: boolean, tableId?: string, extra?: Record<string, unknown>) {
     if (!visual) return;
     const cur = readList(fields, zone);
-    if (cur.includes(column)) return;
-    const list = multi ? [...cur, column] : [column];
-    const nextFields = writeList(fields, zone, list, multi);
-    if (!nextFields.table && tables[0]) nextFields.table = tables[0].id;
+    const curTable = (metaOf(fields)[`${zone}:${column}`]?.tableId as string | undefined) ?? fields.table;
+    if (cur.includes(column) && (!tableId || curTable === tableId)) return;
+    // same name from another table replaces it (a zone holds one chip per name)
+    const list = cur.includes(column) ? cur : multi ? [...cur, column] : [column];
+    let nextFields = writeList(fields, zone, list, multi);
+    if (!nextFields.table) nextFields.table = tableId ?? tables[0]?.id;
+    if (tableId || extra) {
+      const meta = metaOf(nextFields);
+      meta[`${zone}:${column}`] = { ...(meta[`${zone}:${column}`] ?? {}), ...(tableId ? { tableId } : {}), ...(extra ?? {}) };
+      nextFields.meta = meta;
+    }
+    nextFields = rebase(nextFields, tables);
     void patch({ fieldsJson: nextFields });
+  }
+
+  const chipTable = (zone: ReportFieldZone, column: string) =>
+    (metaOf(fields)[`${zone}:${column}`]?.tableId as string | undefined) ?? (fields.table as string | undefined);
+
+  /** zones of the selected visual that hold this table's column */
+  const zonesWith = (tableId: string, column: string) =>
+    zones.filter((z) => readList(fields, z.id).includes(column) && chipTable(z.id, column) === tableId);
+
+  /** Data list checkbox (Power BI): tick = put it where it fits, untick = take it out of the visual. */
+  function toggleData(t: DocTableSummary, column: string, kind: DocColumnKind) {
+    if (!visual) {
+      // nothing selected: start a pivot with this column (a number column becomes a value)
+      const zone = kind === "number" ? "values" : "rows";
+      onCreateType("pivot", {
+        table: t.id,
+        [zone]: [column],
+        meta: { [`${zone}:${column}`]: { tableId: t.id, ...(kind === "number" ? { agg: "sum" } : {}) } },
+      });
+      return;
+    }
+    const inZones = zonesWith(t.id, column);
+    if (inZones.length) {
+      let next: Record<string, unknown> = { ...fields };
+      const meta = metaOf(next);
+      for (const z of inZones) {
+        next = writeList(next, z.id, readList(next, z.id).filter((c) => c !== column), z.multi);
+        delete meta[`${z.id}:${column}`];
+      }
+      next.meta = meta;
+      void patch({ fieldsJson: rebase(next, tables) });
+      return;
+    }
+    const { zone, agg } = autoZone(visual.type, kind, fields);
+    addField(zone.id, column, zone.multi, t.id, agg ? { agg } : undefined);
   }
 
   function removeField(zone: ReportFieldZone, column: string, multi: boolean) {
     if (!visual) return;
     const list = readList(fields, zone).filter((c) => c !== column);
-    void patch({ fieldsJson: writeList(fields, zone, list, multi) });
+    const next = writeList(fields, zone, list, multi);
+    const meta = { ...((next.meta as Record<string, unknown>) ?? {}) };
+    delete meta[`${zone}:${column}`];
+    if (Object.keys(meta).length) next.meta = meta;
+    else delete next.meta;
+    void patch({ fieldsJson: next });
     setMenu(null);
   }
 
-  function onDropZone(zone: ZoneDef, e: React.DragEvent) {
-    e.preventDefault();
-    const hit = parseDrag(e.dataTransfer.getData(FIELD_MIME) || e.dataTransfer.getData("text/plain"));
-    if (!hit) return;
-    addField(zone.id, hit.column, zone.multi);
+  function setChipMeta(zone: ReportFieldZone, column: string, patchMeta: Record<string, unknown>) {
+    if (!visual) return;
+    const meta = { ...((fields.meta as Record<string, unknown>) ?? {}) };
+    const key = `${zone}:${column}`;
+    meta[key] = { ...((meta[key] as object) ?? {}), ...patchMeta };
+    void patch({ fieldsJson: { ...fields, meta } });
+    setMenu(null);
   }
+
+  // a column dropped from the Data pane (another instance of this component) onto one of our zones
+  const dropRef = useRef<(d: FieldDropDetail) => void>(() => undefined);
+  dropRef.current = (d) => {
+    const zone = zones.find((z) => z.id === d.zone);
+    if (!visual || !zone) return;
+    addField(zone.id, d.column, zone.multi, d.tableId);
+  };
+  useEffect(() => {
+    if (pane === "data") return;
+    const on = (e: Event) => dropRef.current((e as CustomEvent<FieldDropDetail>).detail);
+    window.addEventListener(FIELD_DROP_EVENT, on);
+    return () => window.removeEventListener(FIELD_DROP_EVENT, on);
+  }, [pane]);
 
   function setFormat(key: string, value: unknown) {
     if (!visual) return;
@@ -194,13 +322,84 @@ export function ReportInspector({
     void patch({ formatJson: next });
   }
 
+  const dataSearch = (
+    <div className="data-field-search">
+      <Search size={16} strokeWidth={1.8} aria-hidden />
+      <input
+        value={search}
+        onChange={(e) => setSearch(e.target.value)}
+        placeholder={th.dataSearchFields}
+        aria-label={th.dataSearchFields}
+      />
+    </div>
+  );
+
+  const dataList = (
+    <div className="data-field-list report-data-list">
+      {filteredTables.map((t) => {
+        const open = !collapsed.has(t.id);
+        const used = visual ? t.columns.some((c) => zonesWith(t.id, c.name).length > 0) : false;
+        return (
+          <section key={t.id} className="data-field-group">
+            <button
+              type="button"
+              className="data-field-group-head"
+              aria-expanded={open}
+              onClick={() => {
+                setCollapsed((prev) => {
+                  const n = new Set(prev);
+                  if (n.has(t.id)) n.delete(t.id);
+                  else n.add(t.id);
+                  return n;
+                });
+              }}
+            >
+              {open ? <ChevronDown size={16} strokeWidth={1.8} /> : <ChevronRight size={16} strokeWidth={1.8} />}
+              <span className={used ? "report-data-used" : undefined}>{t.name}</span>
+              <span className="muted">{t.kind === "analysis" ? th.tableAnalysis : th.tableImport}</span>
+            </button>
+            {open && (
+              <ul className="data-field-cols">
+                {t.columns.map((c) => {
+                  const on = visual ? zonesWith(t.id, c.name).length > 0 : false;
+                  return (
+                    <li key={c.name}>
+                      <label
+                        className="check-row report-data-col"
+                        onPointerDown={(e) => beginFieldDrag(e, { tableId: t.id, column: c.name })}
+                      >
+                        <input type="checkbox" checked={on} disabled={busy} onChange={() => toggleData(t, c.name, c.kind)} />
+                        <span>{c.name}</span>
+                        {c.kind === "number" && <span className="report-data-kind" title={th.reportNumberCol}>Σ</span>}
+                        {c.key && <span className="key-badge">{th.keyColumn}</span>}
+                      </label>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </section>
+        );
+      })}
+    </div>
+  );
+
+  if (pane === "data") {
+    return (
+      <div className="report-panel-body report-data-pane">
+        {dataSearch}
+        <p className="muted report-pane-hint">{visual ? th.reportTickHint : th.reportTickCreates}</p>
+        {dataList}
+      </div>
+    );
+  }
+
   return (
     <>
       <div className="report-tabs" role="tablist">
         {(
           [
             ["visual", th.reportTabVisual],
-            ["data", th.reportTabData],
             ["detail", th.reportTabDetail],
           ] as const
         ).map(([id, label]) => (
@@ -239,7 +438,6 @@ export function ReportInspector({
                     }}
                   >
                     <Icon size={18} strokeWidth={1.8} aria-hidden />
-                    <span>{th.visualTypes[t]}</span>
                   </button>
                 );
               })}
@@ -266,8 +464,7 @@ export function ReportInspector({
                         <div
                           key={z.id}
                           className="report-zone"
-                          onDragOver={(e) => e.preventDefault()}
-                          onDrop={(e) => onDropZone(z, e)}
+                          data-field-zone={z.id}
                         >
                           <div className="report-zone-label">{z.label}</div>
                           <div className="report-zone-chips">
@@ -287,6 +484,27 @@ export function ReportInspector({
                                 </button>
                                 {menu?.zone === z.id && menu.field === c && (
                                   <span className="report-chip-menu" role="menu">
+                                    {(z.id === "rows" || z.id === "cols" || z.id === "x") && (
+                                      <>
+                                        <button type="button" role="menuitem" onClick={() => setChipMeta(z.id, c, { bucket: "day" })}>{th.reportBucketDay}</button>
+                                        <button type="button" role="menuitem" onClick={() => setChipMeta(z.id, c, { bucket: "week" })}>{th.reportBucketWeek}</button>
+                                        <button type="button" role="menuitem" onClick={() => setChipMeta(z.id, c, { bucket: "month" })}>{th.reportBucketMonth}</button>
+                                        <button type="button" role="menuitem" onClick={() => setChipMeta(z.id, c, { bucket: "quarter" })}>{th.reportBucketQuarter}</button>
+                                        <button type="button" role="menuitem" onClick={() => setChipMeta(z.id, c, { bucket: "year" })}>{th.reportBucketYear}</button>
+                                        <button type="button" role="menuitem" onClick={() => setChipMeta(z.id, c, { bucket: "" })}>{th.reportBucketNone}</button>
+                                      </>
+                                    )}
+                                    {(z.id === "values" || z.id === "measure" || z.id === "y") && (
+                                      <>
+                                        <button type="button" role="menuitem" onClick={() => setChipMeta(z.id, c, { agg: "count" })}>{th.reportAggCount}</button>
+                                        <button type="button" role="menuitem" onClick={() => setChipMeta(z.id, c, { agg: "sum" })}>{th.reportAggSum}</button>
+                                        <button type="button" role="menuitem" onClick={() => setChipMeta(z.id, c, { agg: "avg" })}>{th.reportAggAvg}</button>
+                                        <button type="button" role="menuitem" onClick={() => setChipMeta(z.id, c, { showAs: "" })}>{th.reportShowAsNumber}</button>
+                                        <button type="button" role="menuitem" onClick={() => setChipMeta(z.id, c, { showAs: "pct_grand" })}>{th.reportShowAsPctGrand}</button>
+                                        <button type="button" role="menuitem" onClick={() => setChipMeta(z.id, c, { showAs: "pct_row" })}>{th.reportShowAsPctRow}</button>
+                                        <button type="button" role="menuitem" onClick={() => setChipMeta(z.id, c, { showAs: "pct_col" })}>{th.reportShowAsPctCol}</button>
+                                      </>
+                                    )}
                                     <button type="button" role="menuitem" onClick={() => removeField(z.id, c, z.multi)}>
                                       {th.reportRemoveField}
                                     </button>
@@ -452,61 +670,8 @@ export function ReportInspector({
                 aria-label={th.dataSearchFields}
               />
             </div>
-            {!visual && <p className="muted">{th.reportPickVisualFirst}</p>}
-            {visual && <p className="muted" style={{ fontSize: 12 }}>{th.reportDragHint}</p>}
-            <div className="data-field-list report-data-list">
-              {filteredTables.map((t) => {
-                const open = !collapsed.has(t.id);
-                return (
-                  <section key={t.id} className="data-field-group">
-                    <button
-                      type="button"
-                      className="data-field-group-head"
-                      aria-expanded={open}
-                      onClick={() => {
-                        setCollapsed((s) => {
-                          const n = new Set(s);
-                          if (n.has(t.id)) n.delete(t.id);
-                          else n.add(t.id);
-                          return n;
-                        });
-                      }}
-                    >
-                      {open ? <ChevronDown size={16} strokeWidth={1.8} /> : <ChevronRight size={16} strokeWidth={1.8} />}
-                      <span>{t.name}</span>
-                      <span className="muted">{t.kind === "analysis" ? th.tableAnalysis : th.tableImport}</span>
-                    </button>
-                    {open && (
-                      <ul className="data-field-cols">
-                        {t.columns.map((c) => (
-                          <li key={c.name}>
-                            <button
-                              type="button"
-                              className="report-data-col"
-                              draggable={!!visual}
-                              onDragStart={(e) => {
-                                const payload = JSON.stringify({ tableId: t.id, column: c.name });
-                                e.dataTransfer.setData(FIELD_MIME, payload);
-                                e.dataTransfer.setData("text/plain", payload);
-                                e.dataTransfer.effectAllowed = "copy";
-                              }}
-                              onClick={() => {
-                                if (!visual) return;
-                                const z = zones[0];
-                                if (z) addField(z.id, c.name, z.multi);
-                              }}
-                            >
-                              <span>{c.name}</span>
-                              {c.key && <span className="key-badge">{th.keyColumn}</span>}
-                            </button>
-                          </li>
-                        ))}
-                      </ul>
-                    )}
-                  </section>
-                );
-              })}
-            </div>
+            <p className="muted" style={{ fontSize: 12 }}>{visual ? th.reportTickHint : th.reportTickCreates}</p>
+            {dataList}
           </>
         )}
 

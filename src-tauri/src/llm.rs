@@ -1,25 +1,56 @@
 //! OpenAI-compatible Chat Completions client for the company Gateway (LiteLLM).
 //! The Bearer key is attached here and nowhere else.
 //! Ported from DocAsk (llm.rs): shared client, error mapping, `/v1/models`, `/key/info`.
-//! Streaming, tool calling and daily-activity are dropped; IncAsk calls are non-streaming with
-//! `temperature: 0` and report token usage + LiteLLM's response cost (SPEC §3).
+//! Non-streaming; optional tool calling for document chat. `temperature: 0` and report
+//! token usage + LiteLLM's response cost (SPEC §3).
 
 use crate::errors::{AppError, AppResult};
 use crate::redact::redact_secret;
 use once_cell::sync::Lazy;
 use serde::Serialize;
+use serde_json::Value;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ChatMessage {
     pub role: String,
-    pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 impl ChatMessage {
     pub fn new(role: &str, content: impl Into<String>) -> Self {
-        Self { role: role.into(), content: content.into() }
+        Self {
+            role: role.into(),
+            content: Some(content.into()),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        }
     }
+
+    pub fn tool_result(call_id: &str, name: &str, content: impl Into<String>) -> Self {
+        Self {
+            role: "tool".into(),
+            content: Some(content.into()),
+            tool_calls: None,
+            tool_call_id: Some(call_id.into()),
+            name: Some(name.into()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
 }
 
 /// One shared client: system proxy (reqwest reads the Windows proxy settings and
@@ -49,6 +80,10 @@ struct Body<'a> {
     max_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     response_format: Option<ResponseFormat>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<&'a Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_choice: Option<&'a str>,
 }
 
 pub struct Request<'a> {
@@ -60,6 +95,8 @@ pub struct Request<'a> {
     /// send `response_format: {"type":"json_object"}`
     pub json_mode: bool,
     pub timeout: Duration,
+    pub tools: Option<&'a Value>,
+    pub tool_choice: Option<&'a str>,
 }
 
 /// Reply text + what it cost. `cost` is LiteLLM's `x-litellm-response-cost` header when present.
@@ -70,6 +107,11 @@ pub struct Completion {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub cost: Option<f64>,
+    #[serde(skip)]
+    pub tool_calls: Vec<ToolCall>,
+    /// Raw assistant message tool_calls JSON (for multi-turn tool loops).
+    #[serde(skip)]
+    pub raw_tool_calls: Option<Value>,
 }
 
 /// Non-streaming chat completion with `temperature: 0`.
@@ -80,7 +122,13 @@ pub async fn complete(req: &Request<'_>) -> AppResult<Completion> {
         stream: false,
         temperature: 0.0,
         max_tokens: req.max_tokens,
-        response_format: req.json_mode.then_some(ResponseFormat { kind: "json_object" }),
+        response_format: if req.json_mode && req.tools.is_none() {
+            Some(ResponseFormat { kind: "json_object" })
+        } else {
+            None
+        },
+        tools: req.tools,
+        tool_choice: req.tool_choice,
     };
     let resp = CLIENT
         .post(req.url)
@@ -111,11 +159,48 @@ pub async fn complete(req: &Request<'_>) -> AppResult<Completion> {
 
 pub fn parse_completion(v: &serde_json::Value) -> Completion {
     let u = |k: &str| v.pointer(&format!("/usage/{k}")).and_then(|x| x.as_u64()).unwrap_or(0);
+    let content = v
+        .pointer("/choices/0/message/content")
+        .and_then(|c| match c {
+            Value::String(s) => Some(s.clone()),
+            Value::Null | Value::Array(_) => Some(String::new()),
+            _ => c.as_str().map(str::to_string),
+        })
+        .unwrap_or_default();
+    let raw_tool_calls = v.pointer("/choices/0/message/tool_calls").cloned();
+    let tool_calls = raw_tool_calls
+        .as_ref()
+        .and_then(|t| t.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|tc| {
+                    let id = tc.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let name = tc
+                        .pointer("/function/name")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let arguments = tc
+                        .pointer("/function/arguments")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("{}")
+                        .to_string();
+                    if name.is_empty() {
+                        None
+                    } else {
+                        Some(ToolCall { id, name, arguments })
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     Completion {
-        content: v.pointer("/choices/0/message/content").and_then(|c| c.as_str()).unwrap_or_default().to_string(),
+        content,
         prompt_tokens: u("prompt_tokens"),
         completion_tokens: u("completion_tokens"),
         cost: None,
+        tool_calls,
+        raw_tool_calls,
     }
 }
 
@@ -252,6 +337,8 @@ mod tests {
             temperature: 0.0,
             max_tokens: None,
             response_format: Some(ResponseFormat { kind: "json_object" }),
+            tools: None,
+            tool_choice: None,
         };
         let s = serde_json::to_string(&b).unwrap();
         assert!(s.contains(r#""temperature":0.0"#));
@@ -353,7 +440,7 @@ mod http_tests {
         );
         let msgs = [ChatMessage::new("user", "hi")];
         let url = crate::config::chat_url(&base);
-        let req = Request { url: &url, key: FAKE_KEY, model: "godev1", messages: &msgs, max_tokens: None, json_mode: true, timeout: Duration::from_secs(10) };
+        let req = Request { url: &url, key: FAKE_KEY, model: "godev1", messages: &msgs, max_tokens: None, json_mode: true, timeout: Duration::from_secs(10), tools: None, tool_choice: None };
         let c = complete(&req).await.unwrap();
         let raw = h.join().unwrap();
         assert!(raw.starts_with("POST /v1/chat/completions"));

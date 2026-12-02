@@ -540,10 +540,41 @@ pub fn find_table(conn: &Connection, id_or_name: &str) -> AppResult<DocTable> {
     }
     let hits: Vec<&DocTable> = tables.iter().filter(|t| t.name.eq_ignore_ascii_case(id_or_name)).collect();
     match hits.as_slice() {
-        [one] => Ok((*one).clone()),
-        [] => Err(AppError::new("not_found", "ไม่พบตาราง")),
-        _ => Err(AppError::new("ambiguous", "มีหลายตารางชื่อนี้")),
+        [one] => return Ok((*one).clone()),
+        [] => {}
+        _ => return Err(AppError::new("ambiguous", "มีหลายตารางชื่อนี้")),
     }
+    loose_table(&tables, id_or_name).cloned().ok_or_else(|| {
+        let names = tables.iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(", ");
+        AppError::new("not_found", format!("ไม่พบตาราง \"{id_or_name}\" (มี: {names})"))
+    })
+}
+
+/// Words people (and the chat model) use for "the ticket data" rather than a real table name.
+const TICKET_WORDS: &[&str] = &["t_incidents", "ทิกเก็ต", "ตั๋ว", "ticket", "tickets", "incident", "incidents", "อินซิเดนต์", "ตารางทิกเก็ต", "ข้อมูลทิกเก็ต"];
+
+/// Name lookups from chat: a unique partial match (either way, ignoring case and spaces), or a
+/// generic "ticket" word → the imported (not reference / analysis) table with the most rows.
+fn loose_table<'a>(tables: &'a [DocTable], wanted: &str) -> Option<&'a DocTable> {
+    let squash = |s: &str| s.split_whitespace().collect::<String>().to_lowercase();
+    let w = squash(wanted);
+    if w.is_empty() {
+        return None;
+    }
+    let partial: Vec<&DocTable> = tables
+        .iter()
+        .filter(|t| {
+            let n = squash(&t.name);
+            !n.is_empty() && (n.contains(&w) || (w.chars().count() >= 3 && w.contains(&n)))
+        })
+        .collect();
+    if let [one] = partial.as_slice() {
+        return Some(one);
+    }
+    if TICKET_WORDS.iter().any(|k| squash(k) == w) {
+        return tables.iter().filter(|t| t.kind == "imported").max_by_key(|t| t.row_count);
+    }
+    None
 }
 
 fn sample_rows(conn: &Connection, table: &DocTable) -> AppResult<Vec<Vec<String>>> {

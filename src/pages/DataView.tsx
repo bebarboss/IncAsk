@@ -6,12 +6,19 @@ import type { DocTablePage, DocTableSummary } from "../lib/types";
 
 const PAGE = 80;
 
+interface Field {
+  tableId: string;
+  col: string;
+}
+
 export default function DataView() {
   const [tables, setTables] = useState<DocTableSummary[]>([]);
+  /** base table: the one whose rows are listed (others join to it along the model's lines) */
   const [tableId, setTableId] = useState<string | null>(null);
+  /** ticked columns of any table, in order */
+  const [fields, setFields] = useState<Field[]>([]);
   const [panelSearch, setPanelSearch] = useState("");
   const [dataSearch, setDataSearch] = useState("");
-  const [visibleCols, setVisibleCols] = useState<Set<string>>(new Set());
   const [offset, setOffset] = useState(0);
   const [page, setPage] = useState<DocTablePage | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -22,18 +29,27 @@ export default function DataView() {
     api.listDocTables()
       .then((t) => {
         setTables(t);
-        const first = t[0]?.id ?? null;
-        setTableId(first);
+        // start on the Analysis table if there is one (its rows = the classified tickets)
+        const first = t.find((x) => x.kind === "analysis") ?? t[0];
         if (first) {
-          const cols = t[0].columns.filter((c) => !c.hidden).map((c) => c.name);
-          setVisibleCols(new Set(cols));
+          setTableId(first.id);
+          setFields(first.columns.filter((c) => !c.hidden).map((c) => ({ tableId: first.id, col: c.name })));
         }
       })
       .catch((e) => setErr(errMsg(e)));
   }, []);
 
+  // names sent to the backend: own columns plain, other tables' as "<table>.<col>"
+  const requested = useMemo(() => {
+    const byId = new Map(tables.map((t) => [t.id, t]));
+    return fields.map((f) => (f.tableId === tableId ? f.col : `${byId.get(f.tableId)?.name ?? f.tableId}.${f.col}`));
+  }, [fields, tables, tableId]);
+
   const loadPage = useCallback(async () => {
-    if (!tableId) return;
+    if (!tableId || requested.length === 0) {
+      setPage(null);
+      return;
+    }
     setLoading(true);
     setErr(null);
     try {
@@ -42,7 +58,7 @@ export default function DataView() {
         offset,
         limit: PAGE,
         search: dataSearch || undefined,
-        columns: [...visibleCols],
+        columns: requested,
       });
       setPage(q);
     } catch (e) {
@@ -50,7 +66,7 @@ export default function DataView() {
     } finally {
       setLoading(false);
     }
-  }, [tableId, offset, dataSearch, visibleCols]);
+  }, [tableId, offset, dataSearch, requested]);
 
   useEffect(() => {
     void loadPage();
@@ -58,7 +74,7 @@ export default function DataView() {
 
   useEffect(() => {
     setOffset(0);
-  }, [tableId, dataSearch, visibleCols]);
+  }, [tableId, dataSearch, requested]);
 
   const filteredPanelTables = useMemo(() => {
     const q = panelSearch.trim().toLowerCase();
@@ -70,22 +86,40 @@ export default function DataView() {
     );
   }, [tables, panelSearch]);
 
-  const toggleCol = (name: string) => {
-    setVisibleCols((prev) => {
-      const next = new Set(prev);
-      if (next.has(name)) {
-        if (next.size <= 1) return prev;
-        next.delete(name);
-      } else next.add(name);
+  const isOn = (tid: string, col: string) => fields.some((f) => f.tableId === tid && f.col === col);
+
+  /** Tick / untick any table's column. The first ticked table becomes the base when there is none. */
+  const toggleCol = (tid: string, col: string) => {
+    setFields((prev) => {
+      const next = prev.some((f) => f.tableId === tid && f.col === col)
+        ? prev.filter((f) => !(f.tableId === tid && f.col === col))
+        : [...prev, { tableId: tid, col }];
+      // base = a table that still has ticked columns (keep the current one when it does)
+      const tablesUsed = new Set(next.map((f) => f.tableId));
+      if (!tableId || !tablesUsed.has(tableId)) setTableId(next[0]?.tableId ?? tableId);
       return next;
     });
   };
 
+  /** Click a table name: list its rows with all of its columns (clears other tables' columns). */
   const selectTable = (id: string) => {
     setTableId(id);
     const t = tables.find((x) => x.id === id);
-    if (t) setVisibleCols(new Set(t.columns.filter((c) => !c.hidden).map((c) => c.name)));
+    if (t) setFields(t.columns.filter((c) => !c.hidden).map((c) => ({ tableId: id, col: c.name })));
   };
+
+  const header = (name: string) => {
+    const f = fields[requested.indexOf(name)];
+    if (!f || f.tableId === tableId) return <>{name}</>;
+    const t = tables.find((x) => x.id === f.tableId);
+    return (
+      <>
+        {f.col}
+        <span className="data-col-src">{t?.name}</span>
+      </>
+    );
+  };
+  const baseName = tables.find((t) => t.id === tableId)?.name ?? "";
 
   const total = page?.total ?? 0;
   const canPrev = offset > 0;
@@ -118,6 +152,9 @@ export default function DataView() {
         </header>
 
         {err && <div className="banner err">{err}</div>}
+        {page?.unlinked && page.unlinked.length > 0 && (
+          <div className="banner warn">{th.dataUnlinked(page.unlinked.join(", "), baseName)}</div>
+        )}
 
         <div className="data-table-wrap" aria-busy={loading}>
           {page && page.columns.length > 0 ? (
@@ -125,7 +162,7 @@ export default function DataView() {
               <thead>
                 <tr>
                   {page.columns.map((c) => (
-                    <th key={c.name}>{c.name}</th>
+                    <th key={c.name}>{header(c.name)}</th>
                   ))}
                 </tr>
               </thead>
@@ -194,6 +231,7 @@ export default function DataView() {
                     {t.name}
                   </span>
                   <span className="muted">{t.kind === "analysis" ? th.tableAnalysis : th.tableImport}</span>
+                  {tableId === t.id && fields.some((f) => f.tableId !== t.id) && <span className="data-base-badge">{th.dataBaseTable}</span>}
                 </button>
                 {open && (
                   <ul className="data-field-cols">
@@ -204,12 +242,8 @@ export default function DataView() {
                           <label className="check-row">
                             <input
                               type="checkbox"
-                              checked={tableId === t.id && visibleCols.has(c.name)}
-                              disabled={tableId !== t.id}
-                              onChange={() => {
-                                if (tableId !== t.id) selectTable(t.id);
-                                toggleCol(c.name);
-                              }}
+                              checked={isOn(t.id, c.name)}
+                              onChange={() => toggleCol(t.id, c.name)}
                             />
                             <span>{c.name}</span>
                             {c.key && <span className="key-badge">{th.keyColumn}</span>}

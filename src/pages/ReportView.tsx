@@ -1,15 +1,14 @@
+import type React from "react";
 import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import {
+  FileText,
+  ChevronsLeft,
+  ChevronsRight,
   BarChart3,
-  ChevronLeft,
-  ChevronRight,
   LayoutGrid,
   LineChart,
   Maximize2,
   Monitor,
-  PanelLeftClose,
-  PanelLeftOpen,
-  PanelRightClose,
   PanelRightOpen,
   Pencil,
   PieChart,
@@ -22,10 +21,11 @@ import {
 } from "lucide-react";
 import { AgentChat } from "../components/AgentChat";
 import { mockDrillFromPivotCell, ReportInspector } from "../components/ReportInspector";
+import { ReportChartVisual, ReportPivotVisual, ReportSlicerVisual } from "../components/ReportPivotVisual";
 import { docUndo } from "../components/UndoStack";
 import { th } from "../i18n/th";
 import { api, errMsg } from "../lib/api";
-import type { ReportDrillInfo, ReportPage, ReportVisual, ReportVisualPatch, ReportVisualType } from "../lib/types";
+import type { PivotFilterV2, ReportDrillInfo, ReportPage, ReportVisual, ReportVisualPatch, ReportVisualType } from "../lib/types";
 import { useApp } from "../state";
 
 const VISUAL_ICONS: Record<ReportVisualType, typeof Table2> = {
@@ -62,11 +62,13 @@ export default function ReportView({ present, onPresentChange }: Props) {
   const [selected, setSelected] = useState<string | null>(null);
   const [editMode, setEditMode] = useState(true);
   const [rightTab, setRightTab] = useState<"visual" | "data" | "detail">("visual");
-  const [pagesOpen, setPagesOpen] = useState(true);
   const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [dataPaneOpen, setDataPaneOpen] = useState(true);
   const [zoom, setZoom] = useState(1);
   const [err, setErr] = useState<string | null>(null);
   const [drill, setDrill] = useState<ReportDrillInfo | null>(null);
+  /** Slicer visual id → selected values (empty = all). Applied as cross-filters to other visuals. */
+  const [slicerSel, setSlicerSel] = useState<Record<string, string[]>>({});
   /** Live x/y/w/h while dragging — avoids waiting on API each pointermove. */
   const [draft, setDraft] = useState<Record<string, { x: number; y: number; w: number; h: number }>>({});
   const dragCleanup = useRef<(() => void) | null>(null);
@@ -77,6 +79,16 @@ export default function ReportView({ present, onPresentChange }: Props) {
   const activeVisual = visuals.find((v) => v.id === selected) ?? visuals[0];
   const pageW = activePage?.width ?? 1280;
   const pageH = activePage?.height ?? 720;
+
+  const crossFilters: PivotFilterV2[] = [];
+  for (const v of visuals) {
+    if (v.type !== "slicer") continue;
+    const field = typeof v.fieldsJson.field === "string" ? v.fieldsJson.field : "";
+    const table = typeof v.fieldsJson.table === "string" ? v.fieldsJson.table : "";
+    const values = slicerSel[v.id] ?? [];
+    if (!field || !values.length) continue;
+    crossFilters.push({ column: field, tableId: table || undefined, values });
+  }
 
   useEffect(() => () => dragCleanup.current?.(), []);
 
@@ -114,12 +126,16 @@ export default function ReportView({ present, onPresentChange }: Props) {
         e.preventDefault();
         setPresent(!isPresent);
       }
+      if (e.key === "Escape" && isPresent) {
+        e.preventDefault();
+        setPresent(false);
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [isPresent, setPresent]);
 
-  const addVisual = async (type: ReportVisualType) => {
+  const addVisual = async (type: ReportVisualType, fieldsJson?: Record<string, unknown>) => {
     if (!pageId) return;
     try {
       const vis = await api.createVisual({
@@ -130,6 +146,7 @@ export default function ReportView({ present, onPresentChange }: Props) {
         y: 40 + visuals.length * 20,
         w: type === "card" ? 200 : type === "slicer" ? 180 : 400,
         h: type === "card" ? 120 : type === "slicer" ? 260 : 280,
+        ...(fieldsJson ? { fieldsJson } : {}),
       });
       const pid = pageId;
       await loadVisuals(pid);
@@ -151,6 +168,7 @@ export default function ReportView({ present, onPresentChange }: Props) {
             y: vis.y,
             w: vis.w,
             h: vis.h,
+            ...(fieldsJson ? { fieldsJson } : {}),
           });
           await loadVisuals(pid);
           setSelected(again.id);
@@ -323,51 +341,11 @@ export default function ReportView({ present, onPresentChange }: Props) {
   };
 
   const renderVisualBody = (v: ReportVisual) => {
-    if (v.type === "card") {
-      const val = (v.formatJson.value as string) ?? "—";
-      return <div className="vis-card-value">{val}</div>;
-    }
     if (v.type === "pivot") {
-      const heat = !!v.formatJson.heat;
-      const rows: [string, number, number][] = [
-        ["Internet", 412, 201],
-        ["IPTV", 188, 71],
-        ["Mobile", 256, 84],
-      ];
-      return (
-        <table className={`vis-mini-pivot${heat ? " heat-on" : ""}`}>
-          <tbody>
-            {rows.map(([name, a, b]) => (
-              <tr key={name}>
-                <th>{name}</th>
-                <td>
-                  <button
-                    type="button"
-                    className="vis-cell-btn"
-                    onPointerDown={(e) => e.stopPropagation()}
-                    onClick={(e) => { e.stopPropagation(); openDrill(name, a); }}
-                  >
-                    {a}
-                  </button>
-                </td>
-                <td className={heat ? "heat" : undefined}>
-                  <button
-                    type="button"
-                    className="vis-cell-btn"
-                    onPointerDown={(e) => e.stopPropagation()}
-                    onClick={(e) => { e.stopPropagation(); openDrill(name, b); }}
-                  >
-                    {b}
-                  </button>
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      );
+      return <ReportPivotVisual visual={v} crossFilters={crossFilters} onCell={openDrill} />;
     }
-    if (v.type === "donut") {
-      return <div className="vis-donut" aria-hidden />;
+    if (v.type === "card" || v.type === "bar" || v.type === "stacked_bar" || v.type === "line" || v.type === "donut") {
+      return <ReportChartVisual visual={v} crossFilters={crossFilters} onSlice={openDrill} />;
     }
     if (v.type === "table") {
       const cols = Array.isArray(v.fieldsJson.columns) ? (v.fieldsJson.columns as string[]) : [];
@@ -376,79 +354,23 @@ export default function ReportView({ present, onPresentChange }: Props) {
         : <p className="muted">{th.visualTablePreview}</p>;
     }
     if (v.type === "slicer") {
-      const field = typeof v.fieldsJson.field === "string" ? v.fieldsJson.field : th.reportZoneField;
-      return <p className="muted">{field}</p>;
+      return (
+        <ReportSlicerVisual
+          visual={v}
+          selected={slicerSel[v.id] ?? []}
+          onChange={(vals) => setSlicerSel((prev) => ({ ...prev, [v.id]: vals }))}
+        />
+      );
     }
     return <p className="muted">{th.visualTypes[v.type]}</p>;
   };
 
   return (
-    <div className={`doc-view report-view ${isPresent ? "present" : ""} ${editMode ? "edit" : "view"} ${pagesOpen ? "" : "pages-collapsed"} ${inspectorOpen ? "" : "inspector-collapsed"}`.trim()}>
-      {!isPresent && (
-        <aside className={`report-pages-panel${pagesOpen ? "" : " collapsed"}`}>
-          {pagesOpen ? (
-            <>
-              <div className="report-pages-head">
-                <h2>{th.reportPages}</h2>
-                <div className="report-panel-actions">
-                  <button type="button" className="icon-btn" aria-label={th.reportAddPage} onClick={() => void addPage()}>
-                    <Plus size={18} strokeWidth={1.8} />
-                  </button>
-                  <button
-                    type="button"
-                    className="icon-btn"
-                    aria-label={th.reportCollapsePages}
-                    aria-expanded={true}
-                    onClick={() => setPagesOpen(false)}
-                  >
-                    <PanelLeftClose size={18} strokeWidth={1.8} />
-                  </button>
-                </div>
-              </div>
-              <ul className="report-pages-list">
-                {pages.map((p) => (
-                  <li key={p.id}>
-                    <button
-                      type="button"
-                      className={pageId === p.id ? "selected" : undefined}
-                      onClick={() => setPageId(p.id)}
-                    >
-                      {p.name}
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            </>
-          ) : (
-            <button
-              type="button"
-              className="report-rail-btn"
-              aria-label={th.reportExpandPages}
-              aria-expanded={false}
-              title={th.reportPages}
-              onClick={() => setPagesOpen(true)}
-            >
-              <PanelLeftOpen size={18} strokeWidth={1.8} />
-              <ChevronRight size={14} strokeWidth={1.8} aria-hidden />
-            </button>
-          )}
-        </aside>
-      )}
-
+    <div className={`doc-view report-view ${isPresent ? "present" : ""} ${editMode ? "edit" : "view"} ${inspectorOpen ? "" : "inspector-collapsed"}`.trim()}>
       <div className="report-center">
         {!isPresent && (
           <header className="report-toolbar">
             <div className="report-toolbar-modes">
-              {!pagesOpen && (
-                <button
-                  type="button"
-                  className="icon-btn bordered"
-                  aria-label={th.reportExpandPages}
-                  onClick={() => setPagesOpen(true)}
-                >
-                  <PanelLeftOpen size={18} strokeWidth={1.8} />
-                </button>
-              )}
               <button
                 type="button"
                 className={`btn ${editMode ? "btn-primary" : ""}`}
@@ -557,52 +479,92 @@ export default function ReportView({ present, onPresentChange }: Props) {
             })}
           </div>
         </div>
+        {!isPresent && (
+          <div className="report-page-bar">
+            <FileText size={16} strokeWidth={1.8} aria-hidden />
+            <select
+              className="select"
+              aria-label={th.reportPages}
+              title={th.reportPages}
+              value={pageId ?? ""}
+              onChange={(e) => setPageId(e.target.value)}
+            >
+              {pages.map((p) => (
+                <option key={p.id} value={p.id}>{p.name}</option>
+              ))}
+            </select>
+            <button type="button" className="icon-btn" aria-label={th.reportAddPage} title={th.reportAddPage} onClick={() => void addPage()}>
+              <Plus size={16} strokeWidth={1.8} />
+            </button>
+          </div>
+        )}
       </div>
 
       {!isPresent && (
-        <aside className={`report-right-panel${inspectorOpen ? "" : " collapsed"}`}>
-          {inspectorOpen ? (
-            <>
-              <div className="report-pages-head">
-                <h2>{th.reportInspector}</h2>
-                <button
-                  type="button"
-                  className="icon-btn"
-                  aria-label={th.reportCollapseInspector}
-                  aria-expanded={true}
-                  onClick={() => setInspectorOpen(false)}
-                >
-                  <PanelRightClose size={18} strokeWidth={1.8} />
-                </button>
-              </div>
-              <ReportInspector
-                visual={activeVisual ?? null}
-                tab={rightTab}
-                onTab={setRightTab}
-                drill={drill}
-                onClearDrill={() => setDrill(null)}
-                onPatch={patchVisual}
-                onCreateType={(t) => void addVisual(t)}
-                onOpenData={() => app.setView("data")}
-              />
-            </>
-          ) : (
-            <button
-              type="button"
-              className="report-rail-btn"
-              aria-label={th.reportExpandInspector}
-              aria-expanded={false}
-              title={th.reportInspector}
-              onClick={() => setInspectorOpen(true)}
-            >
-              <ChevronLeft size={14} strokeWidth={1.8} aria-hidden />
-              <PanelRightOpen size={18} strokeWidth={1.8} />
-            </button>
-          )}
-        </aside>
+        <div className="report-side-panes">
+          <ReportPane
+            title={th.reportPaneBuild}
+            open={inspectorOpen}
+            onToggle={setInspectorOpen}
+          >
+            <ReportInspector
+              pane="build"
+              visual={activeVisual ?? null}
+              tab={rightTab === "data" ? "visual" : rightTab}
+              onTab={setRightTab}
+              drill={drill}
+              onClearDrill={() => setDrill(null)}
+              onPatch={patchVisual}
+              onCreateType={(t, f) => void addVisual(t, f)}
+              onOpenData={() => app.setView("data")}
+            />
+          </ReportPane>
+          <ReportPane
+            title={th.reportPaneData}
+            open={dataPaneOpen}
+            onToggle={setDataPaneOpen}
+          >
+            <ReportInspector
+              pane="data"
+              visual={activeVisual ?? null}
+              tab="data"
+              onTab={setRightTab}
+              drill={drill}
+              onClearDrill={() => setDrill(null)}
+              onPatch={patchVisual}
+              onCreateType={(t, f) => void addVisual(t, f)}
+              onOpenData={() => app.setView("data")}
+            />
+          </ReportPane>
+        </div>
       )}
 
       {!isPresent && <AgentChat scope="report" />}
     </div>
+  );
+}
+
+/** One Power BI-style side pane: title + » to fold it into a thin strip (« opens it again). */
+function ReportPane({ title, open, onToggle, children }: { title: string; open: boolean; onToggle: (open: boolean) => void; children: React.ReactNode }) {
+  if (!open) {
+    return (
+      <aside className="report-pane collapsed">
+        <button type="button" className="report-pane-strip" aria-expanded={false} aria-label={`${th.reportPaneOpen} ${title}`} title={title} onClick={() => onToggle(true)}>
+          <ChevronsLeft size={16} strokeWidth={1.8} aria-hidden />
+          <span className="report-pane-vtitle">{title}</span>
+        </button>
+      </aside>
+    );
+  }
+  return (
+    <aside className="report-pane">
+      <div className="report-pane-head">
+        <h2>{title}</h2>
+        <button type="button" className="icon-btn" aria-expanded={true} aria-label={`${th.reportPaneClose} ${title}`} title={th.reportPaneClose} onClick={() => onToggle(false)}>
+          <ChevronsRight size={16} strokeWidth={1.8} />
+        </button>
+      </div>
+      {children}
+    </aside>
   );
 }

@@ -701,6 +701,8 @@ export interface DocTablePage {
   total: number;
   columns: DocColumn[];
   rows: Record<string, string>[];
+  /** requested "<table>.<col>" with no line to the base table in the model */
+  unlinked?: string[];
 }
 
 // ------------------------------------------------------------------ v2 report canvas
@@ -762,6 +764,58 @@ export interface ReportDrillInfo {
   tickets: { id: string; date: string; text: string }[];
 }
 
+/** Document pivot (report canvas) — mirrors Rust `document::report::Pivot*` */
+export interface PivotDimV2 {
+  column: string;
+  tableId?: string | null;
+  /** day | week | month | quarter | year */
+  bucket?: string | null;
+}
+
+export interface PivotMeasureV2 {
+  column: string;
+  agg: string;
+  showAs?: string;
+  tableId?: string | null;
+}
+
+export interface PivotFilterV2 {
+  column: string;
+  tableId?: string | null;
+  values: string[];
+}
+
+export interface PivotQueryV2 {
+  tableId: string;
+  rows: PivotDimV2[];
+  cols: PivotDimV2[];
+  values: PivotMeasureV2[];
+  filters: PivotFilterV2[];
+}
+
+export interface PivotNodeV2 {
+  key: string;
+  values: number[];
+  totals: number[];
+  children: PivotNodeV2[];
+}
+
+export interface PivotV2Result {
+  colKeys: string[][];
+  measures: string[];
+  rows: PivotNodeV2[];
+  colTotals: number[][];
+  grand: number[];
+}
+
+/** Optional per-chip options stored in fieldsJson.meta as `{ "rows:วันที่": { bucket: "month" } }` */
+export interface ReportFieldMeta {
+  bucket?: string;
+  agg?: string;
+  showAs?: string;
+  tableId?: string;
+}
+
 // ------------------------------------------------------------------ v2 agent chat (model + report)
 
 export interface ChatToolCall {
@@ -792,8 +846,42 @@ export interface DocChatResult {
 
 export interface AnalysisRunProgress {
   runId: string;
-  status: "running" | "done" | "failed";
+  status: "running" | "done" | "failed" | "cancelled";
   done: number;
   total: number;
   message?: string | null;
+}
+
+/** `run_analysis` result: progress + whether the file was saved automatically afterwards */
+export interface AnalysisRunOutcome extends AnalysisRunProgress {
+  saved: boolean;
+  session: FileSession | null;
+}
+
+// ------------------------------------------------------------------ v2 analysis settings window
+
+/** Stored analysis definition (snake_case, as in the file — SPEC_v2 §4.2). */
+export interface AnalysisDefJson {
+  source_table: string;
+  text_columns: string[];
+  taxonomy?: {
+    table: string;
+    levels: string[];
+    description?: string | null;
+    examples?: string | null;
+    group_by_source?: string | null;
+    group_by_taxonomy?: string | null;
+  } | null;
+  output_columns: string[];
+  carry_columns: string[];
+  extra_ai_columns: { name: string; instruction: string }[];
+  low_confidence?: number;
+}
+
+export interface AnalysisDraft {
+  /** null = a new analysis */
+  tableId: string | null;
+  name: string;
+  instruction: string;
+  def: AnalysisDefJson;
 }

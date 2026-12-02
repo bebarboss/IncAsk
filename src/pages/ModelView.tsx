@@ -2,6 +2,8 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type Pointer
 import { createPortal } from "react-dom";
 import { ChevronDown, ChevronUp, ChevronsDown, Import, Maximize2, Minus, Plus, Sparkles } from "lucide-react";
 import { AgentChat } from "../components/AgentChat";
+import { ANALYSIS_DONE_EVENT, useAnalysisRun } from "../components/AnalysisRun";
+import { AnalysisSettingsDialog } from "../components/AnalysisSettingsDialog";
 import { ConfirmDialog, Modal } from "../components/ui";
 import { docUndo } from "../components/UndoStack";
 import { th } from "../i18n/th";
@@ -135,13 +137,24 @@ function measureWorldGeom(world: HTMLElement, zoom: number): Geom {
     const r = el.getBoundingClientRect();
     // Skip scrolled-out / zero-size rows — keeps endpoints on visible cells.
     if (r.width < 1 || r.height < 1) return;
-    cols[key] = point(r);
+    const p = point(r);
+    // A row scrolled out of its box's column list pins the line to the list's top/bottom edge
+    // (it used to follow the hidden row outside the box).
+    const list = el.closest(".model-table-cols");
+    if (list) {
+      const lr = list.getBoundingClientRect();
+      const top = (lr.top - base.top) / z + 6;
+      const bottom = (lr.bottom - base.top) / z - 6;
+      if (bottom > top) p.y = Math.min(Math.max(p.y, top), bottom);
+    }
+    cols[key] = p;
   });
   return { cols, boxes };
 }
 
 export default function ModelView() {
   const app = useApp();
+  const startRun = useAnalysisRun();
   const readOnly = !!app.session?.readOnly;
   const [tables, setTables] = useState<ModelTable[]>([]);
   const [rels, setRels] = useState<ModelRelationship[]>([]);
@@ -239,6 +252,15 @@ export default function ModelView() {
     return () => { alive = false; };
     // reload when file or table count changes — not on every dirty tick (avoids wipe during drag/import)
   }, [app.session?.path, app.session?.tableCount]);
+
+  // a run (button, chat, or another view) changed row counts / "มีข้อมูลใหม่" badges
+  useEffect(() => {
+    const onDone = () => {
+      void api.listTables().then(setTables).catch(() => undefined);
+    };
+    window.addEventListener(ANALYSIS_DONE_EVENT, onDone);
+    return () => window.removeEventListener(ANALYSIS_DONE_EVENT, onDone);
+  }, []);
 
   useEffect(() => {
     const gen = ++viewGen.current;
@@ -416,6 +438,21 @@ export default function ModelView() {
       cancelAnimationFrame(raf);
       ro.disconnect();
     };
+  }, []);
+
+  // A box's column list scrolled: re-measure on the next frame (lines follow the visible rows).
+  const remeasureRaf = useRef(0);
+  const remeasure = useCallback(() => {
+    cancelAnimationFrame(remeasureRaf.current);
+    remeasureRaf.current = requestAnimationFrame(() => {
+      if (Object.keys(draftRef.current).length > 0) return;
+      const world = worldRef.current;
+      if (!world) return;
+      const measured = measureWorldGeom(world, zoomRef.current || 1);
+      if (geomEqual(baseGeomRef.current, measured)) return;
+      baseGeomRef.current = measured;
+      setGeomVer((n) => n + 1);
+    });
   }, []);
 
   // Live endpoints: resting measure + draft offset (render-time, no setState).
@@ -737,23 +774,18 @@ export default function ModelView() {
     return { a: edgePoint(from, to), b: edgePoint(to, from) };
   }
 
+  // AI settings window: undefined = closed, null = new analysis, id = edit that analysis
+  const [anSettings, setAnSettings] = useState<string | null | undefined>(undefined);
   const askAnalysis = (send = false) => {
-    window.dispatchEvent(new CustomEvent("incask:agent-prefill", {
-      detail: { scope: "model", text: th.modelChatPrefill, send },
-    }));
+    void send;
+    // the existing analysis when there is one, otherwise a new one
+    const existing = tables.find((t) => t.kind === "analysis");
+    setAnSettings(existing ? existing.id : null);
   };
 
   const runPendingAnalysis = async (table: ModelTable) => {
     if (readOnly) return;
-    try {
-      await api.runAnalysis(table.id, true);
-      app.toast(th.chatAnalysisDone);
-      const [t] = await Promise.all([api.listTables()]);
-      setTables(t);
-      void app.markDirty();
-    } catch (e) {
-      app.toast(errMsg(e));
-    }
+    await startRun(table.id, true);
   };
 
   return (
@@ -867,7 +899,7 @@ export default function ModelView() {
                 </div>
                 {!table.collapsed && (
                   <>
-                    <ul className="model-table-cols">
+                    <ul className="model-table-cols" onScroll={remeasure}>
                       {(table.columns ?? []).map((col) => (
                         <li
                           key={col.name}
@@ -918,6 +950,17 @@ export default function ModelView() {
         {hover && <div className="model-drop-hint">{th.modelDropHint}</div>}
       </div>
 
+      {anSettings !== undefined && (
+        <AnalysisSettingsDialog
+          tableId={anSettings}
+          onClose={() => setAnSettings(undefined)}
+          onSaved={(id, run, isNew) => {
+            void api.listTables().then(setTables).catch(() => undefined);
+            void api.fileSession().then((s) => { if (s) app.noteSession(s); }).catch(() => undefined);
+            if (run) void startRun(id, isNew);
+          }}
+        />
+      )}
       {menu && menuTable && createPortal(
         <div className="popover model-menu" style={{ left: menu.x, top: menu.y }} role="menu">
           <button type="button" className="menu-item" disabled={readOnly || menuTable.kind === "analysis"} onClick={() => { setMenu(null); void appendPicked(menuTable); }}>
@@ -932,6 +975,16 @@ export default function ModelView() {
           <button type="button" className="menu-item" disabled={readOnly} onClick={() => { setMenu(null); void toggleCollapse(menuTable); }}>
             {menuTable.collapsed ? th.modelMenuExpand : th.modelMenuCollapse}
           </button>
+          {menuTable.kind === "analysis" && (
+            <button type="button" className="menu-item" disabled={readOnly} onClick={() => { setMenu(null); setAnSettings(menuTable.id); }}>
+              {th.anSettings}
+            </button>
+          )}
+          {menuTable.kind !== "analysis" && (
+            <button type="button" className="menu-item" disabled={readOnly} onClick={() => { setMenu(null); setAnSettings(null); }}>
+              {th.anTitleNew}
+            </button>
+          )}
           <div className="menu-sep" />
           <button type="button" className="menu-item danger" disabled={readOnly} onClick={() => { setMenu(null); setPendingDelete(menuTable.id); }}>
             {th.modelMenuDelete}
