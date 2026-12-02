@@ -100,6 +100,8 @@ struct Stored {
 
 struct TaxHit {
     levels: Vec<String>,
+    /// every column of this taxonomy row (outputs copy any of them)
+    cells: BTreeMap<String, String>,
     blob: String,
     group: String,
     description: String,
@@ -278,12 +280,13 @@ fn canonical_def(conn: &Connection, raw: &Value) -> AppResult<(AnalysisDef, Stri
         }
     }
     if def.output_columns.is_empty() {
-        def.output_columns = def
+        let tax_cols = def
             .taxonomy
             .as_ref()
-            .map(|t| t.levels.clone())
-            .filter(|l| !l.is_empty())
-            .unwrap_or_else(|| vec!["หมวด".into()]);
+            .and_then(|t| model::find_table(conn, &t.table).ok())
+            .map(|t| t.columns.iter().map(|c| c.name.clone()).filter(|n| !system_col(n)).collect::<Vec<_>>())
+            .unwrap_or_default();
+        def.output_columns = if tax_cols.is_empty() { vec!["หมวด".into()] } else { tax_cols };
     }
     let instruction = raw
         .get("instruction")
@@ -335,15 +338,80 @@ pub fn fill_defaults(conn: &Connection, raw: &Value) -> AppResult<Value> {
         }
     }
     obj.insert("source_table".into(), json!(source.id));
-    // levels given without output columns → outputs follow the levels (+ ความมั่นใจ)
+    // a category table given without output columns → every column of it (+ ความมั่นใจ)
     if raw.get("output_columns").or_else(|| raw.get("outputColumns")).is_none() {
-        if let Some(levels) = obj.get("taxonomy").and_then(|t| t.get("levels")).and_then(|l| l.as_array()).filter(|l| !l.is_empty()) {
-            let mut outs: Vec<Value> = levels.clone();
-            outs.push(json!("ความมั่นใจ"));
+        let tax_id = obj.get("taxonomy").and_then(|t| t.get("table")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if let Ok(t) = model::find_table(conn, &tax_id) {
+            let mut outs: Vec<Value> = t.columns.iter().map(|c| c.name.clone()).filter(|n| !system_col(n)).map(Value::String).collect();
+            outs.push(json!(CONFIDENCE_COL));
             obj.insert("output_columns".into(), Value::Array(outs));
         }
     }
     Ok(out)
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnalysisDraft {
+    /// None = a new analysis
+    pub table_id: Option<String>,
+    pub name: String,
+    pub instruction: String,
+    /// definition with table ids (snake_case keys, as stored)
+    pub def: Value,
+}
+
+/// The settings window's starting point: the stored definition, or the defaults for a new
+/// analysis on `source` (largest imported table when empty).
+pub fn analysis_draft(conn: &Connection, table_id: Option<&str>, source: Option<&str>) -> AppResult<AnalysisDraft> {
+    if let Some(id) = table_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let table = model::find_table(conn, id)?;
+        let stored = load_stored(conn, &table.id)?;
+        let instruction = if stored.instruction == DEFAULT_INSTRUCTION { String::new() } else { stored.instruction.clone() };
+        return Ok(AnalysisDraft { table_id: Some(table.id), name: table.name, instruction, def: serde_json::to_value(&stored.def)? });
+    }
+    let mut def = fill_defaults(conn, &json!({"source_table": source.unwrap_or("")}))?;
+    if let Some(o) = def.as_object_mut() {
+        o.remove("instruction");
+    }
+    let source_name: String = conn
+        .query_row("SELECT name FROM tables WHERE id = ?1", [def["source_table"].as_str().unwrap_or("")], |r| r.get(0))
+        .optional()?
+        .unwrap_or_default();
+    Ok(AnalysisDraft { table_id: None, name: format!("จัดหมวด {}", clip(&source_name, 60)).trim().to_string(), instruction: String::new(), def })
+}
+
+/// Create (no `table_id`) or update an analysis from the settings window. Returns its table id.
+pub fn save_analysis(conn: &Connection, table_id: Option<&str>, name: &str, def: &Value, instruction: &str) -> AppResult<String> {
+    let instruction = instruction.trim();
+    match table_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(id) => {
+            let table = model::find_table(conn, id)?;
+            let mut body = def.clone();
+            body["instruction"] = json!(if instruction.is_empty() { DEFAULT_INSTRUCTION } else { instruction });
+            update_analysis(conn, &table.id, &body, None)?;
+            let name = name.trim();
+            if !name.is_empty() && name != table.name {
+                super::tables::rename_doc_table(conn, &table.id, name)?;
+            }
+            Ok(table.id)
+        }
+        None => create_analysis(conn, def, Some(instruction).filter(|s| !s.is_empty()), Some(name).filter(|s| !s.trim().is_empty())),
+    }
+}
+
+/// Add (or replace) one column the AI decides, e.g. ต้นเหตุ = "user หรือ โปรแกรม".
+pub fn add_ai_column(conn: &Connection, table_id: &str, name: &str, instruction: &str) -> AppResult<()> {
+    let table = model::find_table(conn, table_id)?;
+    let stored = load_stored(conn, &table.id)?;
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 60 || system_col(name) {
+        return Err(AppError::new("bad_name", "ชื่อคอลัมน์ต้องไม่ว่างและยาวไม่เกิน 60 ตัวอักษร"));
+    }
+    let mut def = stored.def.clone();
+    def.extra_ai_columns.retain(|e| e.name != name);
+    def.extra_ai_columns.push(ExtraAi { name: name.to_string(), instruction: instruction.trim().to_string() });
+    update_analysis(conn, &table.id, &serde_json::to_value(&def)?, None)
 }
 
 /// (analysis table id, its source table id) for every analysis — the implicit `_src_row` link.
@@ -447,7 +515,14 @@ pub fn update_analysis(conn: &Connection, table_id: &str, def_json: &Value, inst
         }
         let _ = conn.execute(&format!("ALTER TABLE {phys} ADD COLUMN {} TEXT", model::quote_ident(&c)), []);
     }
-    for c in schema_columns(&def) {
+    // columns taken out of the definition leave the table's column list (data stays in the table)
+    let keep = schema_columns(&def);
+    for old in &existing {
+        if !keep.iter().any(|k| k == old) {
+            conn.execute("DELETE FROM columns WHERE table_id = ?1 AND name = ?2", params![table_id, old])?;
+        }
+    }
+    for c in keep {
         if existing.iter().any(|e| e == &c) {
             continue;
         }
@@ -539,6 +614,28 @@ fn pending_new_rows(conn: &Connection, stored: &Stored) -> AppResult<i64> {
         model::quote_ident(&dest)
     );
     Ok(conn.query_row(&sql, [], |r| r.get(0))?)
+}
+
+/// Value of output column `col` for a chosen category row: the taxonomy column of the same name
+/// (any column — levels, description, notes …); for older definitions whose output names differ
+/// from the taxonomy's, the level at the same position.
+fn tax_value(def: &AnalysisDef, levels: &[String], cells: &BTreeMap<String, String>, col: &str) -> String {
+    if let Some(v) = cells.get(col) {
+        return v.clone();
+    }
+    category_columns(def).iter().position(|c| c == col).and_then(|i| levels.get(i)).cloned().unwrap_or_default()
+}
+
+/// Output columns that identify the category (used to recognise a person's correction): the
+/// columns that are taxonomy levels, or by position for older definitions.
+fn level_outputs(def: &AnalysisDef) -> Vec<String> {
+    let cats = category_columns(def);
+    let levels = def.taxonomy.as_ref().map(|t| t.levels.clone()).unwrap_or_default();
+    let named: Vec<String> = cats.iter().filter(|c| levels.contains(c)).cloned().collect();
+    if !named.is_empty() {
+        return named;
+    }
+    cats.into_iter().take(levels.len().max(1)).collect()
 }
 
 /// Output column that shows the answer's confidence (not a category level).
@@ -643,11 +740,9 @@ pub fn default_def_for(conn: &Connection, source_id: &str) -> AppResult<Value> {
             "examples": examples
         })
     });
-    let mut output = taxonomy
-        .as_ref()
-        .and_then(|t| t.get("levels"))
-        .and_then(|v| v.as_array())
-        .map(|arr| arr.iter().filter_map(|x| x.as_str().map(str::to_string)).collect::<Vec<_>>())
+    // every column of the category table is filled from the row the AI picks
+    let mut output = tax
+        .map(|t| t.columns.iter().map(|c| c.name.clone()).filter(|n| !system_col(n)).collect::<Vec<_>>())
         .filter(|l| !l.is_empty())
         .unwrap_or_else(|| vec!["หมวด".into()]);
     if !output.iter().any(|c| c == "ความมั่นใจ") {
@@ -1023,6 +1118,8 @@ pub fn finish_run(conn: &Connection, plan: &RunPlan, stats: &RunStats, status: &
 struct LlmCat {
     group: String,
     cat: Cat,
+    levels: Vec<String>,
+    cells: BTreeMap<String, String>,
 }
 
 /// What the LLM batches need, read once under the document lock.
@@ -1052,9 +1149,15 @@ pub struct BatchDone {
 const DEFAULT_INSTRUCTION: &str = "จัดหมวดจากข้อความตามตารางอ้างอิง";
 const FEW_SHOT_PER_GROUP: usize = 8;
 
+/// Column names shown to the model as the category path: the taxonomy levels.
+fn prompt_levels(def: &AnalysisDef) -> Vec<String> {
+    def.taxonomy.as_ref().map(|t| t.levels.clone()).filter(|l| !l.is_empty()).unwrap_or_else(|| category_columns(def))
+}
+
 pub fn llm_context(conn: &Connection, plan: &RunPlan) -> AppResult<LlmContext> {
     let taxonomy = load_taxonomy(conn, plan.def.taxonomy.as_ref())?;
-    let levels = category_columns(&plan.def);
+    // the model chooses among the category levels; every output column is then copied from the row
+    let levels = prompt_levels(&plan.def);
     let mut cats = Vec::new();
     for (i, hit) in taxonomy.iter().enumerate() {
         if hit.levels.iter().all(|v| v.trim().is_empty()) {
@@ -1064,6 +1167,8 @@ pub fn llm_context(conn: &Connection, plan: &RunPlan) -> AppResult<LlmContext> {
         cats.push(LlmCat {
             group: hit.group.trim().to_string(),
             cat: Cat { code: format!("C{:03}", i + 1), values, description: hit.description.clone(), examples: hit.examples.clone(), cause: None },
+            levels: hit.levels.clone(),
+            cells: hit.cells.clone(),
         });
     }
     let few_shot = if cats.is_empty() { HashMap::new() } else { human_examples(conn, plan, &cats)? };
@@ -1084,7 +1189,7 @@ fn human_examples(conn: &Connection, plan: &RunPlan, cats: &[LlmCat]) -> AppResu
         return Ok(HashMap::new());
     }
     let src_list = needed.iter().map(|c| format!("s.{}", model::quote_ident(c))).collect::<Vec<_>>().join(", ");
-    let out_list = category_columns(&plan.def).iter().map(|c| format!("a.{}", model::quote_ident(c))).collect::<Vec<_>>().join(", ");
+    let out_list = level_outputs(&plan.def).iter().map(|c| format!("a.{}", model::quote_ident(c))).collect::<Vec<_>>().join(", ");
     let sql = format!(
         "SELECT {src_list}, {out_list} FROM {phys} a JOIN {src_phys} s ON s._row = a._src_row WHERE a._source = 'human' ORDER BY a._updated_at DESC LIMIT 400"
     );
@@ -1096,7 +1201,7 @@ fn human_examples(conn: &Connection, plan: &RunPlan, cats: &[LlmCat]) -> AppResu
         for (i, name) in needed.iter().enumerate() {
             cells.insert(name.clone(), row.get::<_, Option<String>>(i)?.unwrap_or_default());
         }
-        let cat_cols = category_columns(&plan.def);
+        let cat_cols = level_outputs(&plan.def);
         let chosen: Vec<String> = (0..cat_cols.len())
             .map(|j| row.get::<_, Option<String>>(needed.len() + j).map(|v| v.unwrap_or_default()))
             .collect::<Result<_, _>>()?;
@@ -1109,7 +1214,7 @@ fn human_examples(conn: &Connection, plan: &RunPlan, cats: &[LlmCat]) -> AppResu
             .unwrap_or_default();
         let code = cats.iter().find(|c| {
             (c.group.is_empty() || group.is_empty() || c.group == group)
-                && cat_cols.iter().zip(chosen.iter()).all(|(col, v)| c.cat.values.get(col).map(|x| x.trim()) == Some(v.trim()))
+                && cat_cols.iter().zip(chosen.iter()).all(|(col, v)| tax_value(&plan.def, &c.levels, &c.cells, col).trim() == v.trim())
         });
         let Some(code) = code else { continue };
         let list = out.entry(group).or_default();
@@ -1142,10 +1247,10 @@ pub fn make_batches(plan: &RunPlan, todo: &[usize], batch_size: usize) -> Vec<Ba
     out
 }
 
-fn cats_for<'a>(ctx: &'a LlmContext, group: &str) -> Vec<&'a Cat> {
-    let scoped: Vec<&Cat> = ctx.cats.iter().filter(|c| c.group.is_empty() || group.is_empty() || c.group == group).map(|c| &c.cat).collect();
+fn cats_for<'a>(ctx: &'a LlmContext, group: &str) -> Vec<&'a LlmCat> {
+    let scoped: Vec<&LlmCat> = ctx.cats.iter().filter(|c| c.group.is_empty() || group.is_empty() || c.group == group).collect();
     if scoped.is_empty() {
-        ctx.cats.iter().map(|c| &c.cat).collect()
+        ctx.cats.iter().collect()
     } else {
         scoped
     }
@@ -1177,9 +1282,9 @@ fn free_prompt(ctx: &LlmContext, group: &str) -> String {
     )
 }
 
-fn answer_to_result(ctx: &LlmContext, cats: &[&Cat], a: &crate::classify::parse::Answer) -> RowResult {
+fn answer_to_result(ctx: &LlmContext, cats: &[&LlmCat], a: &crate::classify::parse::Answer) -> RowResult {
     let mut fields = serde_json::Map::new();
-    let cat = a.code.as_deref().and_then(|code| cats.iter().find(|c| c.code == code));
+    let cat = a.code.as_deref().and_then(|code| cats.iter().find(|c| c.cat.code == code));
     let free = cats.is_empty();
     for col in &ctx.def.output_columns {
         if col == CONFIDENCE_COL {
@@ -1188,7 +1293,7 @@ fn answer_to_result(ctx: &LlmContext, cats: &[&Cat], a: &crate::classify::parse:
         let v = if free {
             a.extra.get(col).cloned().unwrap_or_default()
         } else {
-            cat.and_then(|c| c.values.get(col).cloned()).unwrap_or_default()
+            cat.map(|c| tax_value(&ctx.def, &c.levels, &c.cells, col)).unwrap_or_default()
         };
         fields.insert(col.clone(), json!(v));
     }
@@ -1218,13 +1323,13 @@ pub async fn ask_batch(
         names.splice(0..0, category_columns(&ctx.def));
         free_prompt(ctx, &job.group)
     } else {
-        let owned: Vec<Cat> = cats.iter().map(|c| (*c).clone()).collect();
+        let owned: Vec<Cat> = cats.iter().map(|c| c.cat.clone()).collect();
         let extra: Vec<(String, String)> = ctx.def.extra_ai_columns.iter().map(|e| (e.name.clone(), e.instruction.clone())).collect();
         let label = if job.group.is_empty() { ctx.table_label.clone() } else { job.group.clone() };
         let shots = ctx.few_shot.get(&job.group).cloned().unwrap_or_default();
-        prompt::system_prompt(&label, &category_columns(&ctx.def), &owned, &shots, &ctx.team, &extra)
+        prompt::system_prompt(&label, &prompt_levels(&ctx.def), &owned, &shots, &ctx.team, &extra)
     };
-    let codes: HashSet<String> = cats.iter().map(|c| c.code.clone()).collect();
+    let codes: HashSet<String> = cats.iter().map(|c| c.cat.code.clone()).collect();
     let ids: Vec<String> = (1..=job.idx.len()).map(|i| format!("r{i}")).collect();
     let mut done = BatchDone { results: Vec::new(), tokens_in: 0, tokens_out: 0, cost: None };
     let mut ask = ids.clone();
@@ -1285,23 +1390,13 @@ fn load_taxonomy(conn: &Connection, tax: Option<&TaxonomyDef>) -> AppResult<Vec<
         Ok(t) => t,
         Err(_) => return Ok(Vec::new()),
     };
-    let mut select = tax.levels.clone();
-    if let Some(d) = tax.description.as_ref().filter(|s| !s.is_empty()) {
-        if !select.contains(d) {
-            select.push(d.clone());
+    // levels first (their order is the category path), then every other column of the table
+    let mut select: Vec<String> = tax.levels.iter().filter(|c| table.columns.iter().any(|col| col.name == **c)).cloned().collect();
+    for c in &table.columns {
+        if !select.contains(&c.name) && !system_col(&c.name) {
+            select.push(c.name.clone());
         }
     }
-    if let Some(e) = tax.examples.as_ref().filter(|s| !s.is_empty()) {
-        if !select.contains(e) {
-            select.push(e.clone());
-        }
-    }
-    if let Some(g) = tax.group_by_taxonomy.as_ref() {
-        if !select.contains(g) {
-            select.push(g.clone());
-        }
-    }
-    select.retain(|c| table.columns.iter().any(|col| col.name == *c));
     if select.is_empty() {
         return Ok(Vec::new());
     }
@@ -1313,8 +1408,10 @@ fn load_taxonomy(conn: &Connection, tax: Option<&TaxonomyDef>) -> AppResult<Vec<
     while let Some(row) = q.next()? {
         let mut levels = Vec::new();
         let mut blob = String::new();
+        let mut cells = BTreeMap::new();
         for (i, name) in select.iter().enumerate() {
             let v = row.get::<_, Option<String>>(i)?.unwrap_or_default();
+            cells.insert(name.clone(), v.trim().to_string());
             if tax.levels.iter().any(|l| l == name) {
                 levels.push(v.clone());
             }
@@ -1336,7 +1433,7 @@ fn load_taxonomy(conn: &Connection, tax: Option<&TaxonomyDef>) -> AppResult<Vec<
         };
         let description = text_of_col(tax.description.as_ref());
         let examples = text_of_col(tax.examples.as_ref());
-        out.push(TaxHit { levels, blob, group, description, examples });
+        out.push(TaxHit { levels, cells, blob, group, description, examples });
     }
     Ok(out)
 }
@@ -1364,6 +1461,7 @@ fn classify_stub(def: &AnalysisDef, text: &str, group: &str, taxonomy: &[TaxHit]
             best = Some((score, hit));
         }
     }
+    let fallback = taxonomy.iter().find(|h| group.is_empty() || h.group == group || h.group.is_empty());
     let (levels, confidence, reason) = if let Some((score, hit)) = best {
         (hit.levels.clone(), if score >= 3 { 0.86 } else { 0.62 }, format!("จับคำในตารางหมวดหมู่ ({score})"))
     } else if let Some(hit) = taxonomy.iter().find(|h| group.is_empty() || h.group == group || h.group.is_empty()) {
@@ -1372,8 +1470,10 @@ fn classify_stub(def: &AnalysisDef, text: &str, group: &str, taxonomy: &[TaxHit]
         (Vec::new(), 0.2, "ไม่มีแถวหมวดหมู่ให้เทียบ".to_string())
     };
     let mut fields = serde_json::Map::new();
-    for (i, name) in category_columns(def).iter().enumerate() {
-        fields.insert(name.clone(), json!(levels.get(i).cloned().unwrap_or_default()));
+    let cells = best.map(|(_, h)| h.cells.clone()).or_else(|| fallback.map(|h| h.cells.clone())).unwrap_or_default();
+    for name in category_columns(def) {
+        let v = tax_value(def, &levels, &cells, &name);
+        fields.insert(name, json!(v));
     }
     for extra in &def.extra_ai_columns {
         fields.insert(extra.name.clone(), json!(""));
@@ -1801,6 +1901,45 @@ mod tests {
     }
 
     #[test]
+    fn settings_window_draft_save_and_ai_decided_column() {
+        let c = conn();
+        let src = import(&c, "ทิกเก็ต", "imported", Some("เลข"), &["เลข", "รายละเอียด", "Solution"], &[&["A", "ล็อกอินไม่ได้", "รีเซ็ตรหัส"], &["B", "จอขาว", "เคลียร์แคช"]]);
+        let topics = import(&c, "หัวข้อ", "reference", None, &["หมวด", "ย่อย", "สรุป"], &[&["Login", "รหัสผิด", "ให้รีเซ็ต"], &["Display", "จอขาว", "เคลียร์แคช"]]);
+        let draft = analysis_draft(&c, None, Some(&src)).unwrap();
+        assert!(draft.table_id.is_none());
+        assert_eq!(draft.def["output_columns"], json!(["หมวด", "ย่อย", "สรุป", "ความมั่นใจ"]), "every reference column + confidence");
+        // the user ticks two text columns and adds an AI-decided column
+        let mut def = draft.def.clone();
+        def["text_columns"] = json!(["รายละเอียด", "Solution"]);
+        def["extra_ai_columns"] = json!([{"name": "ต้นเหตุ", "instruction": "ตอบ user หรือ โปรแกรม"}]);
+        let id = save_analysis(&c, None, "ผล AI", &def, "").unwrap();
+        let shown = model::column_names(&c, &id).unwrap();
+        assert!(shown.contains(&"ต้นเหตุ".to_string()) && shown.contains(&"สรุป".to_string()), "{shown:?}");
+        let llm: LlmFn = Arc::new(|system: String, user: String| {
+            Box::pin(async move {
+                assert!(system.contains("\"ต้นเหตุ\": ตอบ user หรือ โปรแกรม"));
+                assert!(user.contains("รีเซ็ตรหัส"), "both text columns are sent");
+                let msg: Value = serde_json::from_str(&user).unwrap();
+                let results: Vec<Value> = msg["tickets"].as_array().unwrap().iter().map(|t| json!({"id": t["id"], "code": "C001", "confidence": 0.9, "reason": "r", "extra": {"ต้นเหตุ": "user"}})).collect();
+                Ok(Completion { content: json!({"results": results}).to_string(), prompt_tokens: 1, completion_tokens: 1, cost: None, tool_calls: vec![], raw_tool_calls: None })
+            })
+        });
+        let (p, _) = run_llm(&c, &id, true, &llm);
+        assert_eq!(p.done, 2);
+        let phys = model::quote_ident(&model::physical_name(&id).unwrap());
+        let row: (String, String, String) = c.query_row(&format!("SELECT \"หมวด\", \"สรุป\", \"ต้นเหตุ\" FROM {phys} LIMIT 1"), [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        assert_eq!(row, ("Login".into(), "ให้รีเซ็ต".into(), "user".into()));
+        // edit: drop สรุป from the outputs → it leaves the table's column list; add another via chat tool
+        let mut def2 = analysis_draft(&c, Some(&id), None).unwrap().def;
+        def2["output_columns"] = json!(["หมวด", "ย่อย", "ความมั่นใจ"]);
+        save_analysis(&c, Some(&id), "ผล AI", &def2, "").unwrap();
+        add_ai_column(&c, &id, "ความเร่งด่วน", "สูง กลาง ต่ำ").unwrap();
+        let shown = model::column_names(&c, &id).unwrap();
+        assert!(!shown.contains(&"สรุป".to_string()) && shown.contains(&"ความเร่งด่วน".to_string()), "{shown:?}");
+        let _ = topics;
+    }
+
+    #[test]
     fn data_view_joins_analysis_source_and_topics_without_duplicating_rows() {
         use crate::document::tables::{query_doc_table, DocTableQuery};
         let c = conn();
@@ -1873,13 +2012,18 @@ mod tests {
         let (p, stats) = run_llm(&c, &id, true, &fake(calls.clone(), None));
         println!("done {} / {} · error {} · calls {} · {:?}", p.done, p.total, stats.error, calls.load(Ordering::SeqCst), p.message);
         let first = cats_for(&ctx, "");
-        let sys = crate::classify::prompt::system_prompt("x", &category_columns(&ctx.def),&first.iter().map(|c| (*c).clone()).collect::<Vec<_>>(), &[], "", &[]);
+        let sys = crate::classify::prompt::system_prompt("x", &prompt_levels(&ctx.def), &first.iter().map(|c| c.cat.clone()).collect::<Vec<_>>(), &[], "", &[]);
         println!("prompt chars {}\n{}", sys.chars().count(), sys.chars().take(1500).collect::<String>());
         assert!(!sys.contains("| ความมั่นใจ |"), "confidence is not a category level");
         assert!(p.done > 0);
         let phys = model::quote_ident(&model::physical_name(&id).unwrap());
         let empty: i64 = c.query_row(&format!("SELECT COUNT(*) FROM {phys} WHERE COALESCE(\"ความมั่นใจ\", '') = ''"), [], |r| r.get(0)).unwrap();
         assert_eq!(empty, 0, "confidence column filled");
+        // every reference column is an output, filled from the chosen category row
+        assert!(def["output_columns"].as_array().unwrap().iter().any(|c| c == "สรุปวิเคราะห์ Call"), "{}", def["output_columns"]);
+        let filled: i64 = c.query_row(&format!("SELECT COUNT(*) FROM {phys} WHERE COALESCE(\"สรุปวิเคราะห์ Call\", '') != ''"), [], |r| r.get(0)).unwrap();
+        println!("สรุปวิเคราะห์ Call filled on {filled} rows");
+        assert!(filled > 0);
     }
 
     #[test]

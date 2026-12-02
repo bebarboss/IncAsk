@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { ChevronDown, ChevronUp, ChevronsDown, Import, Maximize2, Minus, Plus, Sparkles } from "lucide-react";
 import { AgentChat } from "../components/AgentChat";
 import { ANALYSIS_DONE_EVENT, useAnalysisRun } from "../components/AnalysisRun";
+import { AnalysisSettingsDialog } from "../components/AnalysisSettingsDialog";
 import { ConfirmDialog, Modal } from "../components/ui";
 import { docUndo } from "../components/UndoStack";
 import { th } from "../i18n/th";
@@ -773,10 +774,13 @@ export default function ModelView() {
     return { a: edgePoint(from, to), b: edgePoint(to, from) };
   }
 
+  // AI settings window: undefined = closed, null = new analysis, id = edit that analysis
+  const [anSettings, setAnSettings] = useState<string | null | undefined>(undefined);
   const askAnalysis = (send = false) => {
-    window.dispatchEvent(new CustomEvent("incask:agent-prefill", {
-      detail: { scope: "model", text: th.modelChatPrefill, send },
-    }));
+    void send;
+    // the existing analysis when there is one, otherwise a new one
+    const existing = tables.find((t) => t.kind === "analysis");
+    setAnSettings(existing ? existing.id : null);
   };
 
   const runPendingAnalysis = async (table: ModelTable) => {
@@ -946,6 +950,17 @@ export default function ModelView() {
         {hover && <div className="model-drop-hint">{th.modelDropHint}</div>}
       </div>
 
+      {anSettings !== undefined && (
+        <AnalysisSettingsDialog
+          tableId={anSettings}
+          onClose={() => setAnSettings(undefined)}
+          onSaved={(id, run, isNew) => {
+            void api.listTables().then(setTables).catch(() => undefined);
+            void api.fileSession().then((s) => { if (s) app.noteSession(s); }).catch(() => undefined);
+            if (run) void startRun(id, isNew);
+          }}
+        />
+      )}
       {menu && menuTable && createPortal(
         <div className="popover model-menu" style={{ left: menu.x, top: menu.y }} role="menu">
           <button type="button" className="menu-item" disabled={readOnly || menuTable.kind === "analysis"} onClick={() => { setMenu(null); void appendPicked(menuTable); }}>
@@ -960,6 +975,16 @@ export default function ModelView() {
           <button type="button" className="menu-item" disabled={readOnly} onClick={() => { setMenu(null); void toggleCollapse(menuTable); }}>
             {menuTable.collapsed ? th.modelMenuExpand : th.modelMenuCollapse}
           </button>
+          {menuTable.kind === "analysis" && (
+            <button type="button" className="menu-item" disabled={readOnly} onClick={() => { setMenu(null); setAnSettings(menuTable.id); }}>
+              {th.anSettings}
+            </button>
+          )}
+          {menuTable.kind !== "analysis" && (
+            <button type="button" className="menu-item" disabled={readOnly} onClick={() => { setMenu(null); setAnSettings(null); }}>
+              {th.anTitleNew}
+            </button>
+          )}
           <div className="menu-sep" />
           <button type="button" className="menu-item danger" disabled={readOnly} onClick={() => { setMenu(null); setPendingDelete(menuTable.id); }}>
             {th.modelMenuDelete}

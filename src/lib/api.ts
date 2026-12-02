@@ -64,6 +64,8 @@ import type {
   DocChatResult,
   AnalysisRunProgress,
   AnalysisRunOutcome,
+  AnalysisDraft,
+  AnalysisDefJson,
 } from "./types";
 import { createMockBackend } from "./mock";
 
@@ -236,6 +238,10 @@ export interface Backend {
   reportChat(message: string, history?: { role: "user" | "assistant"; text: string }[]): Promise<DocChatResult>;
   runAnalysis(tableId: string, newRowsOnly?: boolean): Promise<AnalysisRunOutcome>;
   cancelAnalysis(): Promise<void>;
+  /** settings window: stored definition, or defaults for a new analysis on `source` */
+  analysisDraft(tableId?: string | null, source?: string | null): Promise<AnalysisDraft>;
+  /** create (no tableId) or update; returns the analysis table id */
+  saveAnalysis(input: { tableId: string | null; name: string; def: AnalysisDefJson; instruction: string }): Promise<string>;
   /** Convert a v0.6 project sqlite (by id or path) into a new `.incask` at dest */
   importLegacyProject(opts: { projectId?: string | null; path?: string | null; dest: string }): Promise<{
     path: string;
@@ -407,6 +413,8 @@ function createTauriBackend(): Backend {
     reportChat: (message, history) => call("report_chat", { message, history: history ?? [] }),
     runAnalysis: (tableId, newRowsOnly) => call("run_analysis", { tableId, newRowsOnly: !!newRowsOnly }),
     cancelAnalysis: () => call("cancel_analysis"),
+    analysisDraft: (tableId, source) => call("analysis_draft", { tableId: tableId ?? null, source: source ?? null }),
+    saveAnalysis: (input) => call("save_analysis", { tableId: input.tableId, name: input.name, def: input.def, instruction: input.instruction }),
     importLegacyProject: (opts) =>
       call("import_legacy_project", {
         projectId: opts.projectId ?? null,

@@ -1591,3 +1591,46 @@ code { font-family: var(--mono); font-size: 12.5px; background: var(--code); col
 .report-data-col input { accent-color: var(--accent); }
 .report-data-kind { margin-left: auto; font-size: 11px; color: var(--muted); }
 .report-data-used { font-weight: 700; color: var(--accent-ink); }
+
+/* report: Power BI-style side panes — สร้างวิชวล | ข้อมูล, each folds to a strip */
+.report-side-panes { display: flex; flex: none; min-height: 0; }
+.report-pane {
+  width: 252px; flex: none; min-height: 0;
+  display: flex; flex-direction: column;
+  border-left: 1px solid var(--border); background: var(--sidebar);
+}
+.report-pane.collapsed { width: 34px; }
+.report-pane-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  min-height: 44px; padding: 0 6px 0 12px; border-bottom: 1px solid var(--border); background: var(--surface);
+}
+.report-pane-head h2 { margin: 0; font-size: 14px; font-weight: 700; }
+.report-pane-strip {
+  flex: 1; width: 100%; border: 0; background: transparent; cursor: pointer; color: var(--text-2);
+  display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 10px 0; font: inherit;
+}
+.report-pane-strip:hover { background: var(--hover); }
+.report-pane-vtitle { writing-mode: vertical-rl; font-size: 13px; font-weight: 700; letter-spacing: 0.02em; }
+.report-pane .report-tabs button { min-height: 34px; font-size: 12px; }
+.report-pane .report-type-grid { grid-template-columns: repeat(6, 1fr); gap: 4px; }
+.report-pane .report-type-btn { min-height: 34px; padding: 6px 0; }
+.report-data-pane { gap: 6px; }
+.report-pane-hint { font-size: 11px; margin: 0; }
+
+/* analysis settings window */
+.an-form { display: flex; flex-direction: column; gap: 14px; max-height: 72vh; overflow: auto; padding-right: 4px; }
+.an-row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.an-section { border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; background: var(--surface-2); }
+.an-section h3 { margin: 0; font-size: 14px; }
+.an-help { margin: 0; font-size: 12px; }
+.an-picks { display: flex; flex-direction: column; gap: 6px; }
+.an-picks-search { max-width: 320px; }
+.an-picks-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 4px 8px; max-height: 180px; overflow: auto; }
+.an-pick { display: flex; align-items: center; gap: 6px; padding: 3px 6px; border-radius: 6px; font-size: 13px; cursor: pointer; min-width: 0; }
+.an-pick span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.an-pick.on { background: var(--accent-soft); color: var(--accent-ink); }
+.an-pick input { accent-color: var(--accent); }
+.an-picks-count { font-size: 11px; }
+.an-inline { flex-direction: row; align-items: center; gap: 8px; }
+.an-tax-select { max-width: 420px; }
+.an-extra { display: grid; grid-template-columns: 180px 1fr auto; gap: 8px; align-items: center; }

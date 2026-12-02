@@ -1,7 +1,9 @@
+import type React from "react";
 import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import {
+  ChevronsLeft,
+  ChevronsRight,
   BarChart3,
-  ChevronLeft,
   ChevronRight,
   LayoutGrid,
   LineChart,
@@ -9,7 +11,6 @@ import {
   Monitor,
   PanelLeftClose,
   PanelLeftOpen,
-  PanelRightClose,
   PanelRightOpen,
   Pencil,
   PieChart,
@@ -65,6 +66,7 @@ export default function ReportView({ present, onPresentChange }: Props) {
   const [rightTab, setRightTab] = useState<"visual" | "data" | "detail">("visual");
   const [pagesOpen, setPagesOpen] = useState(true);
   const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [dataPaneOpen, setDataPaneOpen] = useState(true);
   const [zoom, setZoom] = useState(1);
   const [err, setErr] = useState<string | null>(null);
   const [drill, setDrill] = useState<ReportDrillInfo | null>(null);
@@ -544,49 +546,70 @@ export default function ReportView({ present, onPresentChange }: Props) {
       </div>
 
       {!isPresent && (
-        <aside className={`report-right-panel${inspectorOpen ? "" : " collapsed"}`}>
-          {inspectorOpen ? (
-            <>
-              <div className="report-pages-head">
-                <h2>{th.reportInspector}</h2>
-                <button
-                  type="button"
-                  className="icon-btn"
-                  aria-label={th.reportCollapseInspector}
-                  aria-expanded={true}
-                  onClick={() => setInspectorOpen(false)}
-                >
-                  <PanelRightClose size={18} strokeWidth={1.8} />
-                </button>
-              </div>
-              <ReportInspector
-                visual={activeVisual ?? null}
-                tab={rightTab}
-                onTab={setRightTab}
-                drill={drill}
-                onClearDrill={() => setDrill(null)}
-                onPatch={patchVisual}
-                onCreateType={(t, f) => void addVisual(t, f)}
-                onOpenData={() => app.setView("data")}
-              />
-            </>
-          ) : (
-            <button
-              type="button"
-              className="report-rail-btn"
-              aria-label={th.reportExpandInspector}
-              aria-expanded={false}
-              title={th.reportInspector}
-              onClick={() => setInspectorOpen(true)}
-            >
-              <ChevronLeft size={14} strokeWidth={1.8} aria-hidden />
-              <PanelRightOpen size={18} strokeWidth={1.8} />
-            </button>
-          )}
-        </aside>
+        <div className="report-side-panes">
+          <ReportPane
+            title={th.reportPaneBuild}
+            open={inspectorOpen}
+            onToggle={setInspectorOpen}
+          >
+            <ReportInspector
+              pane="build"
+              visual={activeVisual ?? null}
+              tab={rightTab === "data" ? "visual" : rightTab}
+              onTab={setRightTab}
+              drill={drill}
+              onClearDrill={() => setDrill(null)}
+              onPatch={patchVisual}
+              onCreateType={(t, f) => void addVisual(t, f)}
+              onOpenData={() => app.setView("data")}
+            />
+          </ReportPane>
+          <ReportPane
+            title={th.reportPaneData}
+            open={dataPaneOpen}
+            onToggle={setDataPaneOpen}
+          >
+            <ReportInspector
+              pane="data"
+              visual={activeVisual ?? null}
+              tab="data"
+              onTab={setRightTab}
+              drill={drill}
+              onClearDrill={() => setDrill(null)}
+              onPatch={patchVisual}
+              onCreateType={(t, f) => void addVisual(t, f)}
+              onOpenData={() => app.setView("data")}
+            />
+          </ReportPane>
+        </div>
       )}
 
       {!isPresent && <AgentChat scope="report" />}
     </div>
+  );
+}
+
+/** One Power BI-style side pane: title + » to fold it into a thin strip (« opens it again). */
+function ReportPane({ title, open, onToggle, children }: { title: string; open: boolean; onToggle: (open: boolean) => void; children: React.ReactNode }) {
+  if (!open) {
+    return (
+      <aside className="report-pane collapsed">
+        <button type="button" className="report-pane-strip" aria-expanded={false} aria-label={`${th.reportPaneOpen} ${title}`} title={title} onClick={() => onToggle(true)}>
+          <ChevronsLeft size={16} strokeWidth={1.8} aria-hidden />
+          <span className="report-pane-vtitle">{title}</span>
+        </button>
+      </aside>
+    );
+  }
+  return (
+    <aside className="report-pane">
+      <div className="report-pane-head">
+        <h2>{title}</h2>
+        <button type="button" className="icon-btn" aria-expanded={true} aria-label={`${th.reportPaneClose} ${title}`} title={th.reportPaneClose} onClick={() => onToggle(false)}>
+          <ChevronsRight size={16} strokeWidth={1.8} />
+        </button>
+      </div>
+      {children}
+    </aside>
   );
 }

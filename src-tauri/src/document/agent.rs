@@ -75,6 +75,7 @@ pub fn tool_definitions(scope: &str) -> AppResult<Value> {
             ("create_analysis", "สร้างตาราง Analysis — carry_columns คัดลอกคีย์/บริบทจากต้นทาง และ output_columns เป็นคอลัมน์ผล AI", props(&[("def", "object"), ("name", "string"), ("instruction", "string")])),
             ("update_analysis", "แก้ def หรือคำสั่งของตาราง Analysis", props(&[("table", "string"), ("def", "object"), ("instruction", "string")])),
             ("run_analysis", "จัดหมวดเฉพาะแถวที่ยังไม่มีผล", props(&[("table", "string"), ("newRowsOnly", "boolean")])),
+            ("add_ai_column", "เพิ่มคอลัมน์ที่ AI ตัดสินให้ทุกแถวในตาราง Analysis เช่น name=ต้นเหตุ instruction=ตอบ user หรือ โปรแกรม แล้วต้องรันจัดใหม่ทุกแถว (run_analysis newRowsOnly=false) เพื่อเติมค่า", props(&[("table", "string"), ("name", "string"), ("instruction", "string")])),
             ("rename_table", "เปลี่ยนชื่อตาราง", props(&[("table", "string"), ("name", "string")])),
             ("set_key_column", "ตั้งคอลัมน์คีย์ ใช้กันแถวซ้ำตอนเพิ่มข้อมูล", props(&[("table", "string"), ("column", "string")])),
         ],
@@ -204,6 +205,16 @@ pub fn execute_tool(conn: &Connection, scope: &str, name: &str, args: &Value, co
             // hands it to the screen, which starts the `run_analysis` command (with progress).
             let table = if id.trim().is_empty() { "t_incidents" } else { id };
             json!({"startRun": {"table": table, "newRowsOnly": new_only}, "message": "เริ่มจัดหมวดแล้ว ดูความคืบหน้าที่แถบด้านล่าง"})
+        }
+        "add_ai_column" => {
+            let id = arg_str(args, "table", "table_id");
+            let id = if id.is_empty() {
+                model::list_tables(conn)?.into_iter().find(|t| t.kind == "analysis").map(|t| t.id).unwrap_or_default()
+            } else {
+                id.to_string()
+            };
+            analysis::add_ai_column(conn, &id, arg_str(args, "name", "name"), arg_str(args, "instruction", "instruction"))?;
+            json!({"tableId": id, "column": arg_str(args, "name", "name"), "message": "เพิ่มคอลัมน์แล้ว — รันจัดใหม่ทุกแถวเพื่อเติมค่า"})
         }
         "rename_table" => {
             let table = tables::rename_doc_table(conn, arg_str(args, "table", "table_id"), arg_str(args, "name", "name"))?;
@@ -446,7 +457,7 @@ pub fn chat_turn(conn: &Connection, scope: &str, message: &str, model_name: &str
 fn schema_brief(conn: &Connection, scope: &str) -> AppResult<String> {
     let mut lines = Vec::new();
     for t in model::list_tables(conn)? {
-        let cols: Vec<_> = t.columns.iter().map(|c| c.name.as_str()).take(12).collect();
+        let cols: Vec<_> = t.columns.iter().map(|c| c.name.as_str()).take(120).collect();
         lines.push(format!("{} [{}] id={} cols={}", t.name, t.kind, t.id, cols.join(",")));
     }
     if scope == "report" {
@@ -581,8 +592,14 @@ pub async fn chat_turn_llm(
                         confirm: None,
                     });
                     parts.push(ChatTurnPart { kind: "text".into(), text: Some(text.clone()), tool: None, confirm: None });
-                    let payload = redact(&value.to_string());
-                    messages.push(ChatMessage::tool_result(&tc.id, &tc.name, clip(&payload, 2000)));
+                    // list_tables as one line per table (the JSON with every column was cut off
+                    // and left the model with nothing usable)
+                    let payload = if tc.name == "list_tables" {
+                        schema_brief(conn, scope).unwrap_or_else(|_| value.to_string())
+                    } else {
+                        redact(&value.to_string())
+                    };
+                    messages.push(ChatMessage::tool_result(&tc.id, &tc.name, clip(&payload, 8000)));
                 }
             }
             if pending.is_some() {
@@ -733,7 +750,7 @@ fn outcome_text(name: &str, value: &Value) -> String {
             let pct = value.get("matchPct").and_then(|v| v.as_f64()).unwrap_or(0.0);
             format!("สร้างเส้นเชื่อมแล้ว จับคู่ได้ {:.0}%", pct)
         }
-        "create_analysis" | "run_analysis" => value.get("message").and_then(|v| v.as_str()).unwrap_or("บันทึกตาราง Analysis แล้ว").to_string(),
+        "create_analysis" | "run_analysis" | "add_ai_column" => value.get("message").and_then(|v| v.as_str()).unwrap_or("บันทึกตาราง Analysis แล้ว").to_string(),
         "create_visual" => format!("เพิ่ม{}แล้ว", value.get("type").and_then(|v| v.as_str()).unwrap_or("วิชวล")),
         "create_page" => format!("เพิ่มหน้า {} แล้ว", value.get("name").and_then(|v| v.as_str()).unwrap_or("")),
         "delete_visual" => "ลบวิชวลแล้ว".into(),

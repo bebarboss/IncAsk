@@ -14,6 +14,7 @@ import {
   X,
 } from "lucide-react";
 import { th } from "../i18n/th";
+import { ANALYSIS_DONE_EVENT } from "./AnalysisRun";
 import { api } from "../lib/api";
 import type {
   DocColumnKind,
@@ -175,6 +176,7 @@ export function ReportInspector({
   onPatch,
   onCreateType,
   onOpenData,
+  pane = "build",
 }: {
   visual: ReportVisual | null;
   tab: "visual" | "data" | "detail";
@@ -184,6 +186,8 @@ export function ReportInspector({
   onPatch: (patch: ReportVisualPatch) => Promise<void>;
   onCreateType: (type: ReportVisualType, fieldsJson?: Record<string, unknown>) => void;
   onOpenData: () => void;
+  /** Power BI layout: "build" = visual types + field wells (+ details), "data" = table/column tree */
+  pane?: "build" | "data";
 }) {
   const [sub, setSub] = useState<"fields" | "format">("fields");
   const [tables, setTables] = useState<DocTableSummary[]>([]);
@@ -199,7 +203,11 @@ export function ReportInspector({
   }, [visual?.id, visual?.title]);
 
   useEffect(() => {
-    api.listDocTables().then(setTables).catch(() => setTables([]));
+    const load = () => void api.listDocTables().then(setTables).catch(() => setTables([]));
+    load();
+    // an Analysis run (from any view) adds / changes tables and row counts
+    window.addEventListener(ANALYSIS_DONE_EVENT, load);
+    return () => window.removeEventListener(ANALYSIS_DONE_EVENT, load);
   }, []);
 
   const zones = useMemo(() => (visual ? zonesFor(visual.type) : []), [visual]);
@@ -383,13 +391,22 @@ export function ReportInspector({
     </div>
   );
 
+  if (pane === "data") {
+    return (
+      <div className="report-panel-body report-data-pane">
+        {dataSearch}
+        <p className="muted report-pane-hint">{visual ? th.reportTickHint : th.reportTickCreates}</p>
+        {dataList}
+      </div>
+    );
+  }
+
   return (
     <>
       <div className="report-tabs" role="tablist">
         {(
           [
             ["visual", th.reportTabVisual],
-            ["data", th.reportTabData],
             ["detail", th.reportTabDetail],
           ] as const
         ).map(([id, label]) => (
@@ -428,20 +445,13 @@ export function ReportInspector({
                     }}
                   >
                     <Icon size={18} strokeWidth={1.8} aria-hidden />
-                    <span>{th.visualTypes[t]}</span>
                   </button>
                 );
               })}
             </div>
 
             {!visual ? (
-              <div className="report-data-inline">
-                <p className="muted">{th.reportPickOrCreate}</p>
-                <p className="report-panel-label">{th.reportTabData}</p>
-                {dataSearch}
-                <p className="muted" style={{ fontSize: 12 }}>{th.reportTickCreates}</p>
-                {dataList}
-              </div>
+              <p className="muted">{th.reportPickOrCreate}</p>
             ) : (
               <>
                 <div className="report-subtabs" role="tablist">
@@ -515,15 +525,6 @@ export function ReportInspector({
                         </div>
                       );
                     })}
-                  </div>
-                )}
-
-                {sub === "fields" && (
-                  <div className="report-data-inline">
-                    <p className="report-panel-label">{th.reportTabData}</p>
-                    {dataSearch}
-                    <p className="muted" style={{ fontSize: 12 }}>{th.reportTickHint}</p>
-                    {dataList}
                   </div>
                 )}
 

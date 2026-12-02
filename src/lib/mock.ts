@@ -6,6 +6,7 @@ import type { Backend, DrillCell, EventMap, EventName } from "./api";
 import { createModelStore } from "./mockModel";
 import type {
   AnalysisRunProgress,
+  AnalysisDraft,
   DocColumn,
   ClassifyProgress,
   DocChatResult,
@@ -1514,6 +1515,30 @@ export function createMockBackend(): Backend {
     },
     cancelAnalysis: async () => {
       mockAnalysisCancel = true;
+    },
+    analysisDraft: async (tableId, source) => {
+      await wait(60);
+      const src = docTables.find((t) => t.id === source) ?? docTables.find((t) => t.kind !== "analysis") ?? docTables[0];
+      const tax = docTables.find((t) => t.id !== src?.id && t.kind !== "analysis" && t.columns.length <= 6);
+      const draft: AnalysisDraft = {
+        tableId: tableId ?? null,
+        name: tableId ? docTables.find((t) => t.id === tableId)?.name ?? "ผลจัดหมวด" : `จัดหมวด ${src?.name ?? ""}`.trim(),
+        instruction: "",
+        def: {
+          source_table: src?.id ?? "",
+          text_columns: src?.columns.filter((c) => c.kind === "text").slice(0, 2).map((c) => c.name) ?? [],
+          taxonomy: tax ? { table: tax.id, levels: tax.columns.slice(0, 2).map((c) => c.name), description: null, examples: null } : null,
+          output_columns: tax ? [...tax.columns.map((c) => c.name), "ความมั่นใจ"] : ["หมวด"],
+          carry_columns: src?.columns.filter((c) => c.key).map((c) => c.name) ?? [],
+          extra_ai_columns: [],
+          low_confidence: 0.7,
+        },
+      };
+      return clone(draft);
+    },
+    saveAnalysis: async (input) => {
+      await wait(80);
+      return input.tableId ?? `an-${Date.now().toString(36)}`;
     },
     importLegacyProject: async (opts) => {
       await wait(200);

@@ -1459,6 +1459,16 @@ async fn run_analysis_inner(app: AppHandle, table_id: String, new_rows_only: boo
 }
 
 #[tauri::command]
+pub fn analysis_draft(state: S<'_>, table_id: Option<String>, source: Option<String>) -> AppResult<crate::document::analysis::AnalysisDraft> {
+    doc_read(&state, |c| crate::document::analysis::analysis_draft(c, table_id.as_deref(), source.as_deref()))
+}
+
+#[tauri::command]
+pub fn save_analysis(state: S<'_>, table_id: Option<String>, name: String, def: serde_json::Value, instruction: String) -> AppResult<String> {
+    doc_write(&state, |c| crate::document::analysis::save_analysis(c, table_id.as_deref(), &name, &def, &instruction))
+}
+
+#[tauri::command]
 pub fn cancel_analysis() {
     ANALYSIS_CANCEL.store(true, std::sync::atomic::Ordering::SeqCst);
 }
