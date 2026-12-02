@@ -156,7 +156,7 @@ export default function DataView() {
 
       <aside className="data-field-panel">
         <h2 className="data-panel-title">{th.dataFieldPanel}</h2>
-        <div className="data-search">
+        <div className="data-field-search">
           <Search size={16} strokeWidth={1.8} aria-hidden />
           <input
             value={panelSearch}

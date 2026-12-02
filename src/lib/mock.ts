@@ -348,18 +348,14 @@ export function createMockBackend(): Backend {
       rowCount: 1284,
       box: { x: 200, y: 360, w: 260, h: 240 },
       columns: [
-        { name: "เลขอินซิเดนต์", kind: "text", key: true },
         { name: "หัวข้อหลัก", kind: "text" },
         { name: "หัวข้อย่อย", kind: "text" },
         { name: "ความมั่นใจ", kind: "number" },
-        { name: "ที่มา", kind: "text" },
       ],
-      rows: PREVIEW_ROWS.map((r, i) => ({
-        "เลขอินซิเดนต์": r[0],
+      rows: PREVIEW_ROWS.map((_, i) => ({
         "หัวข้อหลัก": ["การเชื่อมต่อ", "คุณภาพภาพ", "บิลและค่าบริการ"][i % 3],
         "หัวข้อย่อย": ["เน็ตหลุด", "ภาพกระตุก", "บิลผิด"][i % 3],
         "ความมั่นใจ": String(0.72 + (i % 5) * 0.05),
-        "ที่มา": i % 2 === 0 ? "AI" : "แคช",
       })),
     },
   ];
@@ -1378,6 +1374,7 @@ export function createMockBackend(): Backend {
       reportVisuals[i] = {
         ...reportVisuals[i],
         ...patch,
+        type: patch.type ?? reportVisuals[i].type,
         fieldsJson: patch.fieldsJson ?? reportVisuals[i].fieldsJson,
         formatJson: patch.formatJson ?? reportVisuals[i].formatJson,
       };

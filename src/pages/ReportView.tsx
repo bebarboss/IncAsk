@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import {
   BarChart3,
   ChevronLeft,
@@ -21,10 +21,11 @@ import {
   ZoomOut,
 } from "lucide-react";
 import { AgentChat } from "../components/AgentChat";
+import { mockDrillFromPivotCell, ReportInspector } from "../components/ReportInspector";
 import { docUndo } from "../components/UndoStack";
 import { th } from "../i18n/th";
 import { api, errMsg } from "../lib/api";
-import type { ReportPage, ReportVisual, ReportVisualType } from "../lib/types";
+import type { ReportDrillInfo, ReportPage, ReportVisual, ReportVisualPatch, ReportVisualType } from "../lib/types";
 import { useApp } from "../state";
 
 const VISUAL_ICONS: Record<ReportVisualType, typeof Table2> = {
@@ -37,6 +38,13 @@ const VISUAL_ICONS: Record<ReportVisualType, typeof Table2> = {
   card: Square,
   slicer: SlidersHorizontal,
 };
+
+const MIN_W = 120;
+const MIN_H = 80;
+
+function clamp(n: number, lo: number, hi: number) {
+  return Math.min(hi, Math.max(lo, n));
+}
 
 interface Props {
   present?: boolean;
@@ -58,9 +66,19 @@ export default function ReportView({ present, onPresentChange }: Props) {
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [zoom, setZoom] = useState(1);
   const [err, setErr] = useState<string | null>(null);
+  const [drill, setDrill] = useState<ReportDrillInfo | null>(null);
+  /** Live x/y/w/h while dragging — avoids waiting on API each pointermove. */
+  const [draft, setDraft] = useState<Record<string, { x: number; y: number; w: number; h: number }>>({});
+  const dragCleanup = useRef<(() => void) | null>(null);
+  const zoomRef = useRef(zoom);
+  zoomRef.current = zoom;
 
   const activePage = pages.find((p) => p.id === pageId) ?? pages[0];
   const activeVisual = visuals.find((v) => v.id === selected) ?? visuals[0];
+  const pageW = activePage?.width ?? 1280;
+  const pageH = activePage?.height ?? 720;
+
+  useEffect(() => () => dragCleanup.current?.(), []);
 
   const loadPages = useCallback(async () => {
     try {
@@ -160,18 +178,190 @@ export default function ReportView({ present, onPresentChange }: Props) {
     setPresent(true);
   };
 
+  function trackPointer(move: (ev: PointerEvent) => void, up: (ev: PointerEvent) => void) {
+    const stop = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", end);
+      if (dragCleanup.current === stop) dragCleanup.current = null;
+    };
+    const end = (ev: PointerEvent) => {
+      stop();
+      up(ev);
+    };
+    dragCleanup.current = stop;
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", end);
+  }
+
+  function commitGeom(v: ReportVisual, next: { x: number; y: number; w: number; h: number }, label: string) {
+    const rounded = {
+      x: Math.round(next.x),
+      y: Math.round(next.y),
+      w: Math.round(next.w),
+      h: Math.round(next.h),
+    };
+    const prev = { x: v.x, y: v.y, w: v.w, h: v.h };
+    setDraft((d) => {
+      if (!(v.id in d)) return d;
+      const n = { ...d };
+      delete n[v.id];
+      return n;
+    });
+    if (prev.x === rounded.x && prev.y === rounded.y && prev.w === rounded.w && prev.h === rounded.h) return;
+    setVisuals((list) => list.map((item) => (item.id === v.id ? { ...item, ...rounded } : item)));
+    const pid = pageId;
+    api.updateVisual(v.id, rounded).then(() => {
+      void app.markDirty();
+      if (!pid) return;
+      docUndo.push({
+        label,
+        undo: async () => {
+          await api.updateVisual(v.id, prev);
+          await loadVisuals(pid);
+          void app.markDirty();
+        },
+        redo: async () => {
+          await api.updateVisual(v.id, rounded);
+          await loadVisuals(pid);
+          void app.markDirty();
+        },
+      });
+    }).catch((e) => {
+      setVisuals((list) => list.map((item) => (item.id === v.id ? { ...item, ...prev } : item)));
+      app.toast(errMsg(e));
+    });
+  }
+
+  async function patchVisual(patch: ReportVisualPatch) {
+    if (!activeVisual || !pageId) return;
+    const id = activeVisual.id;
+    const before = { ...activeVisual };
+    try {
+      const saved = await api.updateVisual(id, patch);
+      setVisuals((list) => list.map((item) => (item.id === id ? saved : item)));
+      void app.markDirty();
+      docUndo.push({
+        label: th.reportInspector,
+        undo: async () => {
+          await api.updateVisual(id, {
+            title: before.title,
+            type: before.type,
+            fieldsJson: before.fieldsJson,
+            formatJson: before.formatJson,
+            x: before.x,
+            y: before.y,
+            w: before.w,
+            h: before.h,
+          });
+          await loadVisuals(pageId);
+          void app.markDirty();
+        },
+        redo: async () => {
+          await api.updateVisual(id, patch);
+          await loadVisuals(pageId);
+          void app.markDirty();
+        },
+      });
+    } catch (e) {
+      app.toast(errMsg(e));
+    }
+  }
+
+  function startMove(e: ReactPointerEvent, v: ReportVisual) {
+    if (!editMode || isPresent || e.button !== 0) return;
+    if ((e.target as HTMLElement).closest(".report-resize, button, a, input, select, textarea, label")) return;
+    e.preventDefault();
+    e.stopPropagation();
+    setSelected(v.id);
+    const sx = e.clientX;
+    const sy = e.clientY;
+    const box = draft[v.id] ?? { x: v.x, y: v.y, w: v.w, h: v.h };
+    trackPointer(
+      (ev) => {
+        const z = zoomRef.current || 1;
+        const x = clamp(box.x + (ev.clientX - sx) / z, 0, Math.max(0, pageW - box.w));
+        const y = clamp(box.y + (ev.clientY - sy) / z, 0, Math.max(0, pageH - box.h));
+        setDraft((d) => ({ ...d, [v.id]: { ...box, x, y } }));
+      },
+      (ev) => {
+        const z = zoomRef.current || 1;
+        const x = clamp(box.x + (ev.clientX - sx) / z, 0, Math.max(0, pageW - box.w));
+        const y = clamp(box.y + (ev.clientY - sy) / z, 0, Math.max(0, pageH - box.h));
+        commitGeom(v, { ...box, x, y }, th.reportMoveVisual);
+      },
+    );
+  }
+
+  function startResize(e: ReactPointerEvent, v: ReportVisual) {
+    if (!editMode || isPresent || e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    setSelected(v.id);
+    const sx = e.clientX;
+    const sy = e.clientY;
+    const box = draft[v.id] ?? { x: v.x, y: v.y, w: v.w, h: v.h };
+    trackPointer(
+      (ev) => {
+        const z = zoomRef.current || 1;
+        const w = clamp(box.w + (ev.clientX - sx) / z, MIN_W, Math.max(MIN_W, pageW - box.x));
+        const h = clamp(box.h + (ev.clientY - sy) / z, MIN_H, Math.max(MIN_H, pageH - box.y));
+        setDraft((d) => ({ ...d, [v.id]: { ...box, w, h } }));
+      },
+      (ev) => {
+        const z = zoomRef.current || 1;
+        const w = clamp(box.w + (ev.clientX - sx) / z, MIN_W, Math.max(MIN_W, pageW - box.x));
+        const h = clamp(box.h + (ev.clientY - sy) / z, MIN_H, Math.max(MIN_H, pageH - box.y));
+        commitGeom(v, { ...box, w, h }, th.reportResizeVisual);
+      },
+    );
+  }
+
+  const openDrill = (label: string, count: number) => {
+    setDrill(mockDrillFromPivotCell(label, count));
+    setRightTab("detail");
+    setInspectorOpen(true);
+  };
+
   const renderVisualBody = (v: ReportVisual) => {
     if (v.type === "card") {
       const val = (v.formatJson.value as string) ?? "—";
       return <div className="vis-card-value">{val}</div>;
     }
     if (v.type === "pivot") {
+      const heat = !!v.formatJson.heat;
+      const rows: [string, number, number][] = [
+        ["Internet", 412, 201],
+        ["IPTV", 188, 71],
+        ["Mobile", 256, 84],
+      ];
       return (
-        <table className="vis-mini-pivot">
+        <table className={`vis-mini-pivot${heat ? " heat-on" : ""}`}>
           <tbody>
-            <tr><th>Internet</th><td>412</td><td className="heat">201</td></tr>
-            <tr><th>IPTV</th><td>188</td><td className="heat mid">71</td></tr>
-            <tr><th>Mobile</th><td>256</td><td className="heat low">84</td></tr>
+            {rows.map(([name, a, b]) => (
+              <tr key={name}>
+                <th>{name}</th>
+                <td>
+                  <button
+                    type="button"
+                    className="vis-cell-btn"
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={(e) => { e.stopPropagation(); openDrill(name, a); }}
+                  >
+                    {a}
+                  </button>
+                </td>
+                <td className={heat ? "heat" : undefined}>
+                  <button
+                    type="button"
+                    className="vis-cell-btn"
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={(e) => { e.stopPropagation(); openDrill(name, b); }}
+                  >
+                    {b}
+                  </button>
+                </td>
+              </tr>
+            ))}
           </tbody>
         </table>
       );
@@ -180,7 +370,14 @@ export default function ReportView({ present, onPresentChange }: Props) {
       return <div className="vis-donut" aria-hidden />;
     }
     if (v.type === "table") {
-      return <p className="muted">{th.visualTablePreview}</p>;
+      const cols = Array.isArray(v.fieldsJson.columns) ? (v.fieldsJson.columns as string[]) : [];
+      return cols.length
+        ? <p className="muted">{cols.join(" · ")}</p>
+        : <p className="muted">{th.visualTablePreview}</p>;
+    }
+    if (v.type === "slicer") {
+      const field = typeof v.fieldsJson.field === "string" ? v.fieldsJson.field : th.reportZoneField;
+      return <p className="muted">{field}</p>;
     }
     return <p className="muted">{th.visualTypes[v.type]}</p>;
   };
@@ -329,21 +526,32 @@ export default function ReportView({ present, onPresentChange }: Props) {
           >
             {visuals.map((v) => {
               const Icon = VISUAL_ICONS[v.type];
+              const box = draft[v.id] ?? { x: v.x, y: v.y, w: v.w, h: v.h };
+              const dragging = !!draft[v.id];
               return (
                 <article
                   key={v.id}
-                  className={`report-visual ${selected === v.id ? "selected" : ""}`}
-                  style={{ left: v.x, top: v.y, width: v.w, height: v.h }}
+                  className={`report-visual${selected === v.id ? " selected" : ""}${editMode && !isPresent ? " editable" : ""}${dragging ? " dragging" : ""}`}
+                  style={{ left: box.x, top: box.y, width: box.w, height: box.h }}
                   onClick={() => editMode && setSelected(v.id)}
+                  onPointerDown={(e) => startMove(e, v)}
                   onKeyDown={(e) => e.key === "Enter" && editMode && setSelected(v.id)}
                   role="button"
                   tabIndex={editMode ? 0 : -1}
+                  aria-grabbed={dragging || undefined}
                 >
                   <header>
                     <Icon size={16} strokeWidth={1.8} aria-hidden />
                     <span>{v.title}</span>
                   </header>
                   <div className="report-visual-body">{renderVisualBody(v)}</div>
+                  {editMode && !isPresent && (
+                    <span
+                      className="report-resize"
+                      aria-label={th.reportResizeVisual}
+                      onPointerDown={(e) => startResize(e, v)}
+                    />
+                  )}
                 </article>
               );
             })}
@@ -367,63 +575,16 @@ export default function ReportView({ present, onPresentChange }: Props) {
                   <PanelRightClose size={18} strokeWidth={1.8} />
                 </button>
               </div>
-              <div className="report-tabs" role="tablist">
-                {(
-                  [
-                    ["visual", th.reportTabVisual],
-                    ["data", th.reportTabData],
-                    ["detail", th.reportTabDetail],
-                  ] as const
-                ).map(([id, label]) => (
-                  <button
-                    key={id}
-                    type="button"
-                    role="tab"
-                    aria-selected={rightTab === id}
-                    className={rightTab === id ? "selected" : undefined}
-                    onClick={() => setRightTab(id)}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-              <div className="report-panel-body">
-                {rightTab === "visual" && activeVisual && (
-                  <>
-                    <p className="report-panel-label">{th.visualType}</p>
-                    <p>{th.visualTypes[activeVisual.type]}</p>
-                    <p className="report-panel-label">{th.visualTitle}</p>
-                    <p>{activeVisual.title}</p>
-                    <p className="report-panel-label">{th.visualPosition}</p>
-                    <p className="mono muted">
-                      x={activeVisual.x} y={activeVisual.y} · {activeVisual.w}×{activeVisual.h}
-                    </p>
-                  </>
-                )}
-                {rightTab === "data" && activeVisual && (
-                  Object.keys(activeVisual.fieldsJson ?? {}).length === 0
-                    ? <p className="muted">{th.reportNoVisual}</p>
-                    : (
-                      <ul className="report-kv">
-                        {Object.entries(activeVisual.fieldsJson).map(([k, v]) => (
-                          <li key={k}><span className="muted">{k}</span><span>{typeof v === "string" ? v : JSON.stringify(v)}</span></li>
-                        ))}
-                      </ul>
-                    )
-                )}
-                {rightTab === "detail" && activeVisual && (
-                  Object.keys(activeVisual.formatJson ?? {}).length === 0
-                    ? <p className="muted">—</p>
-                    : (
-                      <ul className="report-kv">
-                        {Object.entries(activeVisual.formatJson).map(([k, v]) => (
-                          <li key={k}><span className="muted">{k}</span><span>{typeof v === "string" || typeof v === "number" ? String(v) : JSON.stringify(v)}</span></li>
-                        ))}
-                      </ul>
-                    )
-                )}
-                {!activeVisual && <p className="muted">{th.reportNoVisual}</p>}
-              </div>
+              <ReportInspector
+                visual={activeVisual ?? null}
+                tab={rightTab}
+                onTab={setRightTab}
+                drill={drill}
+                onClearDrill={() => setDrill(null)}
+                onPatch={patchVisual}
+                onCreateType={(t) => void addVisual(t)}
+                onOpenData={() => app.setView("data")}
+              />
             </>
           ) : (
             <button

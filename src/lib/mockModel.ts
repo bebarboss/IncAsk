@@ -209,7 +209,8 @@ export function createModelStore() {
       active: true,
     });
     if (which === "noc") return;
-    const ana = add({
+    // Analysis box = AI outputs only; join back by dragging a relationship (no copied source cols).
+    add({
       name: "จัดหมวด",
       kind: "analysis",
       keyColumn: null,
@@ -217,23 +218,12 @@ export function createModelStore() {
       pendingRows: 84,
       boxX: 400,
       boxY: 340,
-      columns: [col("เลขอินซิเดนต์", "text", 0), col("หัวข้อหลัก", "text", 1), col("หัวข้อย่อย", "text", 2), col("ความมั่นใจ", "number", 3)],
+      columns: [col("หัวข้อหลัก", "text", 0), col("หัวข้อย่อย", "text", 1), col("ความมั่นใจ", "number", 2)],
       values: {
-        "เลขอินซิเดนต์": ["INC0102341", "INC0102342", "INC0102343", "INC0102344"],
         "หัวข้อหลัก": ["การเชื่อมต่อ", "คุณภาพภาพ", "บิลและค่าบริการ", "ความเร็ว"],
         "หัวข้อย่อย": ["เน็ตหลุด", "ภาพกระตุก", "ยอดบิลผิด", "Wi-Fi ช้า"],
         "ความมั่นใจ": ["0.91", "0.84", "0.77", "0.66"],
       },
-    });
-    rels.push({
-      id: id(),
-      fromTable: ana.id,
-      fromCol: "เลขอินซิเดนต์",
-      toTable: tix.id,
-      toCol: "เลขอินซิเดนต์",
-      cardinality: "many_to_one",
-      matchRate: 0.93,
-      active: true,
     });
   }
 

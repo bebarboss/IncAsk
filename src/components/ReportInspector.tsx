@@ -1,0 +1,555 @@
+import { useEffect, useMemo, useState } from "react";
+import {
+  BarChart3,
+  ChevronDown,
+  ChevronRight,
+  LayoutGrid,
+  LineChart,
+  MoreHorizontal,
+  PieChart,
+  Search,
+  SlidersHorizontal,
+  Square,
+  Table2,
+  X,
+} from "lucide-react";
+import { th } from "../i18n/th";
+import { api } from "../lib/api";
+import type {
+  DocTableSummary,
+  ReportDrillInfo,
+  ReportFieldZone,
+  ReportVisual,
+  ReportVisualPatch,
+  ReportVisualType,
+} from "../lib/types";
+
+const ALL_TYPES: ReportVisualType[] = ["pivot", "table", "bar", "stacked_bar", "line", "donut", "card", "slicer"];
+
+const TYPE_ICONS: Record<ReportVisualType, typeof Table2> = {
+  pivot: LayoutGrid,
+  table: Table2,
+  bar: BarChart3,
+  stacked_bar: BarChart3,
+  line: LineChart,
+  donut: PieChart,
+  card: Square,
+  slicer: SlidersHorizontal,
+};
+
+const FIELD_MIME = "application/x-incask-field";
+
+type ZoneDef = { id: ReportFieldZone; label: string; multi: boolean };
+
+function zonesFor(type: ReportVisualType): ZoneDef[] {
+  if (type === "pivot") {
+    return [
+      { id: "filters", label: th.reportZoneFilters, multi: true },
+      { id: "rows", label: th.reportZoneRows, multi: true },
+      { id: "cols", label: th.reportZoneCols, multi: true },
+      { id: "values", label: th.reportZoneValues, multi: true },
+    ];
+  }
+  if (type === "bar" || type === "stacked_bar" || type === "line") {
+    return [
+      { id: "x", label: th.reportZoneX, multi: false },
+      { id: "y", label: th.reportZoneY, multi: false },
+      { id: "legend", label: th.reportZoneLegend, multi: false },
+      { id: "filters", label: th.reportZoneFilters, multi: true },
+      { id: "tooltip", label: th.reportZoneTooltip, multi: true },
+    ];
+  }
+  if (type === "donut") {
+    return [
+      { id: "legend", label: th.reportZoneLegend, multi: false },
+      { id: "values", label: th.reportZoneValues, multi: false },
+      { id: "filters", label: th.reportZoneFilters, multi: true },
+    ];
+  }
+  if (type === "card") {
+    return [
+      { id: "measure", label: th.reportZoneMeasure, multi: false },
+      { id: "compare", label: th.reportZoneCompare, multi: false },
+      { id: "filters", label: th.reportZoneFilters, multi: true },
+    ];
+  }
+  if (type === "slicer") {
+    return [{ id: "field", label: th.reportZoneField, multi: false }];
+  }
+  return [{ id: "columns", label: th.reportZoneColumns, multi: true }];
+}
+
+function readList(fields: Record<string, unknown>, zone: ReportFieldZone): string[] {
+  const raw = fields[zone];
+  if (Array.isArray(raw)) return raw.map(String).filter(Boolean);
+  if (typeof raw === "string" && raw.trim()) return [raw.trim()];
+  return [];
+}
+
+function writeList(fields: Record<string, unknown>, zone: ReportFieldZone, list: string[], multi: boolean): Record<string, unknown> {
+  const next = { ...fields };
+  if (list.length === 0) delete next[zone];
+  else if (multi) next[zone] = list;
+  else next[zone] = list[0];
+  return next;
+}
+
+function parseDrag(raw: string): { tableId: string; column: string } | null {
+  try {
+    const v = JSON.parse(raw) as { tableId?: string; column?: string };
+    if (v.tableId && v.column) return { tableId: v.tableId, column: v.column };
+  } catch { /* ignore */ }
+  return null;
+}
+
+export function ReportInspector({
+  visual,
+  tab,
+  onTab,
+  drill,
+  onClearDrill,
+  onPatch,
+  onCreateType,
+  onOpenData,
+}: {
+  visual: ReportVisual | null;
+  tab: "visual" | "data" | "detail";
+  onTab: (t: "visual" | "data" | "detail") => void;
+  drill: ReportDrillInfo | null;
+  onClearDrill: () => void;
+  onPatch: (patch: ReportVisualPatch) => Promise<void>;
+  onCreateType: (type: ReportVisualType) => void;
+  onOpenData: () => void;
+}) {
+  const [sub, setSub] = useState<"fields" | "format">("fields");
+  const [tables, setTables] = useState<DocTableSummary[]>([]);
+  const [search, setSearch] = useState("");
+  const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+  const [titleDraft, setTitleDraft] = useState(visual?.title ?? "");
+  const [menu, setMenu] = useState<{ zone: ReportFieldZone; field: string } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [fmtOpen, setFmtOpen] = useState({ general: true, type: true });
+
+  useEffect(() => {
+    setTitleDraft(visual?.title ?? "");
+  }, [visual?.id, visual?.title]);
+
+  useEffect(() => {
+    api.listDocTables().then(setTables).catch(() => setTables([]));
+  }, []);
+
+  const zones = useMemo(() => (visual ? zonesFor(visual.type) : []), [visual]);
+  const fields = visual?.fieldsJson ?? {};
+  const format = visual?.formatJson ?? {};
+
+  const filteredTables = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return tables;
+    return tables
+      .map((t) => ({
+        ...t,
+        columns: t.columns.filter((c) => c.name.toLowerCase().includes(q) || t.name.toLowerCase().includes(q)),
+      }))
+      .filter((t) => t.name.toLowerCase().includes(q) || t.columns.length > 0);
+  }, [tables, search]);
+
+  async function patch(p: ReportVisualPatch) {
+    if (!visual || busy) return;
+    setBusy(true);
+    try {
+      await onPatch(p);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function addField(zone: ReportFieldZone, column: string, multi: boolean) {
+    if (!visual) return;
+    const cur = readList(fields, zone);
+    if (cur.includes(column)) return;
+    const list = multi ? [...cur, column] : [column];
+    const nextFields = writeList(fields, zone, list, multi);
+    if (!nextFields.table && tables[0]) nextFields.table = tables[0].id;
+    void patch({ fieldsJson: nextFields });
+  }
+
+  function removeField(zone: ReportFieldZone, column: string, multi: boolean) {
+    if (!visual) return;
+    const list = readList(fields, zone).filter((c) => c !== column);
+    void patch({ fieldsJson: writeList(fields, zone, list, multi) });
+    setMenu(null);
+  }
+
+  function onDropZone(zone: ZoneDef, e: React.DragEvent) {
+    e.preventDefault();
+    const hit = parseDrag(e.dataTransfer.getData(FIELD_MIME) || e.dataTransfer.getData("text/plain"));
+    if (!hit) return;
+    addField(zone.id, hit.column, zone.multi);
+  }
+
+  function setFormat(key: string, value: unknown) {
+    if (!visual) return;
+    const next = { ...format, [key]: value };
+    if (value === false || value === "" || value == null) delete next[key];
+    void patch({ formatJson: next });
+  }
+
+  return (
+    <>
+      <div className="report-tabs" role="tablist">
+        {(
+          [
+            ["visual", th.reportTabVisual],
+            ["data", th.reportTabData],
+            ["detail", th.reportTabDetail],
+          ] as const
+        ).map(([id, label]) => (
+          <button
+            key={id}
+            type="button"
+            role="tab"
+            aria-selected={tab === id}
+            className={tab === id ? "selected" : undefined}
+            onClick={() => onTab(id)}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
+      <div className="report-panel-body">
+        {tab === "visual" && (
+          <>
+            <p className="report-panel-label">{th.visualType}</p>
+            <div className="report-type-grid" role="group" aria-label={th.visualType}>
+              {ALL_TYPES.map((t) => {
+                const Icon = TYPE_ICONS[t];
+                const selected = visual?.type === t;
+                return (
+                  <button
+                    key={t}
+                    type="button"
+                    className={`report-type-btn${selected ? " selected" : ""}`}
+                    aria-label={th.visualTypes[t]}
+                    title={th.visualTypes[t]}
+                    disabled={busy}
+                    onClick={() => {
+                      if (visual) void patch({ type: t });
+                      else onCreateType(t);
+                    }}
+                  >
+                    <Icon size={18} strokeWidth={1.8} aria-hidden />
+                    <span>{th.visualTypes[t]}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {!visual ? (
+              <p className="muted">{th.reportPickOrCreate}</p>
+            ) : (
+              <>
+                <div className="report-subtabs" role="tablist">
+                  <button type="button" role="tab" className={sub === "fields" ? "selected" : undefined} aria-selected={sub === "fields"} onClick={() => setSub("fields")}>
+                    {th.reportSubFields}
+                  </button>
+                  <button type="button" role="tab" className={sub === "format" ? "selected" : undefined} aria-selected={sub === "format"} onClick={() => setSub("format")}>
+                    {th.reportSubFormat}
+                  </button>
+                </div>
+
+                {sub === "fields" && (
+                  <div className="report-field-zones">
+                    {zones.map((z) => {
+                      const chips = readList(fields, z.id);
+                      return (
+                        <div
+                          key={z.id}
+                          className="report-zone"
+                          onDragOver={(e) => e.preventDefault()}
+                          onDrop={(e) => onDropZone(z, e)}
+                        >
+                          <div className="report-zone-label">{z.label}</div>
+                          <div className="report-zone-chips">
+                            {chips.map((c) => (
+                              <span key={c} className="report-chip">
+                                <span>{c}</span>
+                                <button
+                                  type="button"
+                                  className="icon-btn"
+                                  aria-label={th.reportChipMenu}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setMenu(menu?.field === c && menu.zone === z.id ? null : { zone: z.id, field: c });
+                                  }}
+                                >
+                                  <MoreHorizontal size={14} strokeWidth={1.8} />
+                                </button>
+                                {menu?.zone === z.id && menu.field === c && (
+                                  <span className="report-chip-menu" role="menu">
+                                    <button type="button" role="menuitem" onClick={() => removeField(z.id, c, z.multi)}>
+                                      {th.reportRemoveField}
+                                    </button>
+                                  </span>
+                                )}
+                              </span>
+                            ))}
+                            {chips.length === 0 && <span className="report-zone-empty">{th.reportDropHint}</span>}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {sub === "format" && (
+                  <div className="report-format">
+                    <button
+                      type="button"
+                      className="report-fold-head"
+                      aria-expanded={fmtOpen.general}
+                      onClick={() => setFmtOpen((s) => ({ ...s, general: !s.general }))}
+                    >
+                      {fmtOpen.general ? <ChevronDown size={16} strokeWidth={1.8} /> : <ChevronRight size={16} strokeWidth={1.8} />}
+                      {th.reportFormatGeneral}
+                    </button>
+                    {fmtOpen.general && (
+                      <div className="report-fold-body">
+                        <label className="field">
+                          <span className="field-label">{th.visualTitle}</span>
+                          <input
+                            className="input"
+                            value={titleDraft}
+                            disabled={busy}
+                            onChange={(e) => setTitleDraft(e.target.value)}
+                            onBlur={() => {
+                              const t = titleDraft.trim();
+                              if (t && t !== visual.title) void patch({ title: t });
+                              else setTitleDraft(visual.title);
+                            }}
+                          />
+                        </label>
+                        <label className="check-row">
+                          <input
+                            type="checkbox"
+                            checked={format.showTitle !== false}
+                            onChange={(e) => setFormat("showTitle", e.target.checked)}
+                          />
+                          <span>{th.reportShowTitle}</span>
+                        </label>
+                        <label className="check-row">
+                          <input
+                            type="checkbox"
+                            checked={format.border !== false}
+                            onChange={(e) => setFormat("border", e.target.checked)}
+                          />
+                          <span>{th.reportShowBorder}</span>
+                        </label>
+                        <p className="report-panel-label">{th.visualPosition}</p>
+                        <p className="mono muted">
+                          x={Math.round(visual.x)} y={Math.round(visual.y)} · {Math.round(visual.w)}×{Math.round(visual.h)}
+                        </p>
+                      </div>
+                    )}
+
+                    <button
+                      type="button"
+                      className="report-fold-head"
+                      aria-expanded={fmtOpen.type}
+                      onClick={() => setFmtOpen((s) => ({ ...s, type: !s.type }))}
+                    >
+                      {fmtOpen.type ? <ChevronDown size={16} strokeWidth={1.8} /> : <ChevronRight size={16} strokeWidth={1.8} />}
+                      {th.visualTypes[visual.type]}
+                    </button>
+                    {fmtOpen.type && (
+                      <div className="report-fold-body">
+                        {(visual.type === "pivot" || visual.type === "table") && (
+                          <>
+                            <label className="check-row">
+                              <input type="checkbox" checked={!!format.heat} onChange={(e) => setFormat("heat", e.target.checked)} />
+                              <span>Heatmap</span>
+                            </label>
+                            <label className="field">
+                              <span className="field-label">{th.reportPivotStyle}</span>
+                              <select
+                                className="select"
+                                value={String(format.style ?? "green")}
+                                onChange={(e) => setFormat("style", e.target.value)}
+                              >
+                                <option value="green">{th.reportStyleGreen}</option>
+                                <option value="blue">{th.reportStyleBlue}</option>
+                                <option value="gray">{th.reportStyleGray}</option>
+                                <option value="orange">{th.reportStyleOrange}</option>
+                              </select>
+                            </label>
+                            <label className="field">
+                              <span className="field-label">{th.reportPivotLayout}</span>
+                              <select
+                                className="select"
+                                value={String(format.layout ?? "tabular")}
+                                onChange={(e) => setFormat("layout", e.target.value)}
+                              >
+                                <option value="compact">{th.reportLayoutCompact}</option>
+                                <option value="tabular">{th.reportLayoutTabular}</option>
+                                <option value="classic">{th.reportLayoutClassic}</option>
+                              </select>
+                            </label>
+                          </>
+                        )}
+                        {visual.type === "card" && (
+                          <label className="field">
+                            <span className="field-label">{th.reportCardValue}</span>
+                            <input
+                              className="input"
+                              value={String(format.value ?? "")}
+                              onChange={(e) => setFormat("value", e.target.value)}
+                            />
+                          </label>
+                        )}
+                        {(visual.type === "bar" || visual.type === "stacked_bar" || visual.type === "line" || visual.type === "donut") && (
+                          <>
+                            <label className="check-row">
+                              <input type="checkbox" checked={format.dataLabels === true} onChange={(e) => setFormat("dataLabels", e.target.checked)} />
+                              <span>{th.reportDataLabels}</span>
+                            </label>
+                            <label className="check-row">
+                              <input type="checkbox" checked={format.grid !== false} onChange={(e) => setFormat("grid", e.target.checked)} />
+                              <span>{th.reportGrid}</span>
+                            </label>
+                          </>
+                        )}
+                        {visual.type === "slicer" && (
+                          <label className="field">
+                            <span className="field-label">{th.reportSlicerMode}</span>
+                            <select
+                              className="select"
+                              value={String(format.slicerMode ?? "list")}
+                              onChange={(e) => setFormat("slicerMode", e.target.value)}
+                            >
+                              <option value="list">{th.reportSlicerList}</option>
+                              <option value="buttons">{th.reportSlicerButtons}</option>
+                              <option value="date">{th.reportSlicerDate}</option>
+                            </select>
+                          </label>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </>
+            )}
+          </>
+        )}
+
+        {tab === "data" && (
+          <>
+            <div className="data-field-search">
+              <Search size={16} strokeWidth={1.8} aria-hidden />
+              <input
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder={th.dataSearchFields}
+                aria-label={th.dataSearchFields}
+              />
+            </div>
+            {!visual && <p className="muted">{th.reportPickVisualFirst}</p>}
+            {visual && <p className="muted" style={{ fontSize: 12 }}>{th.reportDragHint}</p>}
+            <div className="data-field-list report-data-list">
+              {filteredTables.map((t) => {
+                const open = !collapsed.has(t.id);
+                return (
+                  <section key={t.id} className="data-field-group">
+                    <button
+                      type="button"
+                      className="data-field-group-head"
+                      aria-expanded={open}
+                      onClick={() => {
+                        setCollapsed((s) => {
+                          const n = new Set(s);
+                          if (n.has(t.id)) n.delete(t.id);
+                          else n.add(t.id);
+                          return n;
+                        });
+                      }}
+                    >
+                      {open ? <ChevronDown size={16} strokeWidth={1.8} /> : <ChevronRight size={16} strokeWidth={1.8} />}
+                      <span>{t.name}</span>
+                      <span className="muted">{t.kind === "analysis" ? th.tableAnalysis : th.tableImport}</span>
+                    </button>
+                    {open && (
+                      <ul className="data-field-cols">
+                        {t.columns.map((c) => (
+                          <li key={c.name}>
+                            <button
+                              type="button"
+                              className="report-data-col"
+                              draggable={!!visual}
+                              onDragStart={(e) => {
+                                const payload = JSON.stringify({ tableId: t.id, column: c.name });
+                                e.dataTransfer.setData(FIELD_MIME, payload);
+                                e.dataTransfer.setData("text/plain", payload);
+                                e.dataTransfer.effectAllowed = "copy";
+                              }}
+                              onClick={() => {
+                                if (!visual) return;
+                                const z = zones[0];
+                                if (z) addField(z.id, c.name, z.multi);
+                              }}
+                            >
+                              <span>{c.name}</span>
+                              {c.key && <span className="key-badge">{th.keyColumn}</span>}
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </section>
+                );
+              })}
+            </div>
+          </>
+        )}
+
+        {tab === "detail" && (
+          drill ? (
+            <div className="report-drill">
+              <div className="report-drill-head">
+                <strong>{drill.label}</strong>
+                <button type="button" className="icon-btn" aria-label={th.close} onClick={onClearDrill}>
+                  <X size={16} strokeWidth={1.8} />
+                </button>
+              </div>
+              <p className="muted">{th.reportDrillCount.replace("{n}", String(drill.count))}</p>
+              <ul className="report-drill-list">
+                {drill.tickets.map((t) => (
+                  <li key={t.id}>
+                    <span className="mono">{t.id}</span>
+                    <span className="muted">{t.date}</span>
+                    <span>{t.text}</span>
+                  </li>
+                ))}
+              </ul>
+              <button type="button" className="btn" onClick={onOpenData}>
+                {th.reportOpenInData}
+              </button>
+            </div>
+          ) : (
+            <p className="muted">{th.reportDrillEmpty}</p>
+          )
+        )}
+      </div>
+    </>
+  );
+}
+
+export function mockDrillFromPivotCell(service: string, value: number): ReportDrillInfo {
+  return {
+    label: service,
+    count: value,
+    tickets: [
+      { id: "INC0102341", date: "02/10/2569", text: `${service} — เน็ตหลุดช่วงค่ำ` },
+      { id: "INC0102348", date: "05/10/2569", text: `${service} — สัญญาณอ่อนในอาคาร` },
+      { id: "INC0102355", date: "08/10/2569", text: `${service} — รีเซ็ตแล้วไม่หาย` },
+    ].slice(0, Math.min(3, Math.max(1, Math.ceil(value / 100)))),
+  };
+}

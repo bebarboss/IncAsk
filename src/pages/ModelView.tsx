@@ -67,9 +67,77 @@ function curve(a: Pt, b: Pt) {
   const dir = b.x >= a.x ? 1 : -1;
   return `M ${a.x} ${a.y} C ${a.x + dx * dir} ${a.y}, ${b.x - dx * dir} ${b.y}, ${b.x} ${b.y}`;
 }
+/** Exit/enter at left or right edge of the column row (centers look detached inside the card). */
+function edgePoint(center: Pt, toward: Pt): Pt {
+  return {
+    x: toward.x >= center.x ? center.x + BOX_W / 2 : center.x - BOX_W / 2,
+    y: center.y,
+  };
+}
 function boxHeight(t: ModelTable) {
   if (t.collapsed) return 56;
-  return 64 + t.columns.length * 32 + (t.pendingRows > 0 ? 40 : 0);
+  const cols = t.columns?.length ?? 0;
+  // Column list is capped in CSS (max-height: 220px) — fit() should match visible box.
+  const body = Math.min(6 + cols * 32, 220);
+  return 48 + body + (t.pendingRows > 0 ? 40 : 0);
+}
+
+type Geom = { cols: Record<string, Pt>; boxes: Record<string, Pt> };
+
+function geomEqual(a: Geom, b: Geom) {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+/** Shift a resting geom by live draft positions (no DOM read while dragging). */
+function offsetGeom(base: Geom, tables: ModelTable[], draft: Record<string, Pt>): Geom {
+  if (Object.keys(draft).length === 0) return base;
+  const dx: Record<string, number> = {};
+  const dy: Record<string, number> = {};
+  for (const t of tables) {
+    const d = draft[t.id];
+    if (!d) continue;
+    dx[t.id] = d.x - t.boxX;
+    dy[t.id] = d.y - t.boxY;
+  }
+  if (Object.keys(dx).length === 0) return base;
+  const cols: Record<string, Pt> = {};
+  const boxes: Record<string, Pt> = {};
+  for (const [id, p] of Object.entries(base.boxes)) {
+    boxes[id] = { x: p.x + (dx[id] ?? 0), y: p.y + (dy[id] ?? 0) };
+  }
+  for (const [key, p] of Object.entries(base.cols)) {
+    let tid = "";
+    try {
+      const v = JSON.parse(key) as unknown;
+      if (Array.isArray(v) && typeof v[0] === "string") tid = v[0];
+    } catch { /* ignore */ }
+    cols[key] = { x: p.x + (dx[tid] ?? 0), y: p.y + (dy[tid] ?? 0) };
+  }
+  return { cols, boxes };
+}
+
+function measureWorldGeom(world: HTMLElement, zoom: number): Geom {
+  const base = world.getBoundingClientRect();
+  const z = zoom || 1;
+  const point = (r: DOMRect): Pt => ({
+    x: Math.round(((r.left + r.width / 2 - base.left) / z) * 2) / 2,
+    y: Math.round(((r.top + r.height / 2 - base.top) / z) * 2) / 2,
+  });
+  const cols: Record<string, Pt> = {};
+  const boxes: Record<string, Pt> = {};
+  world.querySelectorAll<HTMLElement>("[data-box]").forEach((el) => {
+    const id = el.dataset.box;
+    if (id) boxes[id] = point(el.getBoundingClientRect());
+  });
+  world.querySelectorAll<HTMLElement>("[data-anchor]").forEach((el) => {
+    const key = el.dataset.anchor;
+    if (!key) return;
+    const r = el.getBoundingClientRect();
+    // Skip scrolled-out / zero-size rows — keeps endpoints on visible cells.
+    if (r.width < 1 || r.height < 1) return;
+    cols[key] = point(r);
+  });
+  return { cols, boxes };
 }
 
 export default function ModelView() {
@@ -90,8 +158,8 @@ export default function ModelView() {
   const [keyFor, setKeyFor] = useState<string | null>(null);
   const [pendingDelete, setPendingDelete] = useState<string | null>(null);
   const [colDrag, setColDrag] = useState<{ name: string; x: number; y: number } | null>(null);
-  const [geom, setGeom] = useState<{ cols: Record<string, Pt>; boxes: Record<string, Pt> }>({ cols: {}, boxes: {} });
-  const [layoutTick, setLayoutTick] = useState(0);
+  /** Bumps only after a resting DOM measure — never during drag. */
+  const [geomVer, setGeomVer] = useState(0);
   const surfaceRef = useRef<HTMLDivElement>(null);
   const worldRef = useRef<HTMLDivElement>(null);
   const zoomRef = useRef(zoom);
@@ -100,8 +168,11 @@ export default function ModelView() {
   const viewGen = useRef(0);
   const dragCleanup = useRef<(() => void) | null>(null);
   const ingestRef = useRef<(paths: string[]) => Promise<void>>(async () => {});
+  const baseGeomRef = useRef<Geom>({ cols: {}, boxes: {} });
+  const draftRef = useRef(draft);
   zoomRef.current = zoom;
   panRef.current = pan;
+  draftRef.current = draft;
 
   const applyBatch = useCallback((batch: RowBatchResult) => {
     app.noteSession(batch.session);
@@ -312,41 +383,44 @@ export default function ModelView() {
     return () => window.removeEventListener("keydown", onKey);
   }, [fit, zoomBy]);
 
+  // Idle only: measure DOM into a ref. Drag path must not setState here (was max-update-depth / white screen).
+  useLayoutEffect(() => {
+    if (Object.keys(draft).length > 0) return;
+    const world = worldRef.current;
+    if (!world) return;
+    const measured = measureWorldGeom(world, zoom);
+    if (geomEqual(baseGeomRef.current, measured)) return;
+    baseGeomRef.current = measured;
+    setGeomVer((n) => n + 1);
+  }, [tables, rels, zoom, draft]);
+
   useEffect(() => {
     const el = surfaceRef.current;
     if (!el) return;
-    const ro = new ResizeObserver(() => setLayoutTick((n) => n + 1));
+    let raf = 0;
+    const ro = new ResizeObserver(() => {
+      if (Object.keys(draftRef.current).length > 0) return;
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(() => {
+        if (Object.keys(draftRef.current).length > 0) return;
+        const world = worldRef.current;
+        if (!world) return;
+        const measured = measureWorldGeom(world, zoomRef.current || 1);
+        if (geomEqual(baseGeomRef.current, measured)) return;
+        baseGeomRef.current = measured;
+        setGeomVer((n) => n + 1);
+      });
+    });
     ro.observe(el);
-    return () => ro.disconnect();
+    return () => {
+      cancelAnimationFrame(raf);
+      ro.disconnect();
+    };
   }, []);
 
-  useLayoutEffect(() => {
-    const world = worldRef.current;
-    if (!world) return;
-    const base = world.getBoundingClientRect();
-    const z = zoom || 1;
-    const point = (r: DOMRect): Pt => ({
-      x: Math.round(((r.left + r.width / 2 - base.left) / z) * 2) / 2,
-      y: Math.round(((r.top + r.height / 2 - base.top) / z) * 2) / 2,
-    });
-    const cols: Record<string, Pt> = {};
-    const boxes: Record<string, Pt> = {};
-    world.querySelectorAll<HTMLElement>("[data-box]").forEach((el) => {
-      const id = el.dataset.box;
-      if (id) boxes[id] = point(el.getBoundingClientRect());
-    });
-    world.querySelectorAll<HTMLElement>("[data-anchor]").forEach((el) => {
-      const key = el.dataset.anchor;
-      if (!key) return;
-      const r = el.getBoundingClientRect();
-      if (r.width >= 1) cols[key] = point(r);
-    });
-    setGeom((prev) => (
-      JSON.stringify(prev.cols) === JSON.stringify(cols) && JSON.stringify(prev.boxes) === JSON.stringify(boxes)
-        ? prev
-        : { cols, boxes }
-    ));
-  }, [tables, rels, zoom, pan, draft, layoutTick]);
+  // Live endpoints: resting measure + draft offset (render-time, no setState).
+  const geom = offsetGeom(baseGeomRef.current, tables, draft);
+  void geomVer;
 
   useEffect(() => {
     if (!menu && !editor) return;
@@ -420,15 +494,32 @@ export default function ModelView() {
         const z = zoomRef.current || 1;
         const x = clampBox(x0 + (ev.clientX - sx) / z);
         const y = clampBox(y0 + (ev.clientY - sy) / z);
+        if (Math.abs(x - x0) < 1 && Math.abs(y - y0) < 1) {
+          setDraft((d) => {
+            const next = { ...d };
+            delete next[table.id];
+            return next;
+          });
+          return;
+        }
+        // Keep the box where the user dropped it while the save round-trips (avoids snap-back / crooked lines).
+        setTables((list) => list.map((item) => (item.id === table.id ? { ...item, boxX: x, boxY: y } : item)));
         setDraft((d) => {
           const next = { ...d };
           delete next[table.id];
           return next;
         });
-        if (Math.abs(x - x0) < 1 && Math.abs(y - y0) < 1) return;
         api.setTableBox(table.id, x, y, table.collapsed).then((saved) => {
           app.noteSession(saved.session);
-          setTables((list) => list.map((item) => (item.id === table.id ? saved.table : item)));
+          setTables((list) => list.map((item) => {
+            if (item.id !== table.id) return item;
+            const next = saved.table;
+            return {
+              ...item,
+              ...next,
+              columns: next.columns?.length ? next.columns : item.columns,
+            };
+          }));
         }).catch((err) => app.toast(errMsg(err)));
       },
     );
@@ -639,6 +730,12 @@ export default function ModelView() {
   function endPoint(tableId: string, col: string) {
     return geom.cols[anchorKey(tableId, col)] ?? geom.boxes[tableId];
   }
+  function relEnds(rel: ModelRelationship): { a: Pt; b: Pt } | null {
+    const from = endPoint(rel.fromTable, rel.fromCol);
+    const to = endPoint(rel.toTable, rel.toCol);
+    if (!from || !to) return null;
+    return { a: edgePoint(from, to), b: edgePoint(to, from) };
+  }
 
   const askAnalysis = (send = false) => {
     window.dispatchEvent(new CustomEvent("incask:agent-prefill", {
@@ -725,10 +822,9 @@ export default function ModelView() {
         <div ref={worldRef} className="canvas-world" style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }}>
           <svg className="canvas-lines" width={WORLD} height={WORLD} viewBox={`0 0 ${WORLD} ${WORLD}`}>
             {rels.map((rel) => {
-              const a = endPoint(rel.fromTable, rel.fromCol);
-              const b = endPoint(rel.toTable, rel.toCol);
-              if (!a || !b) return null;
-              const d = curve(a, b);
+              const ends = relEnds(rel);
+              if (!ends) return null;
+              const d = curve(ends.a, ends.b);
               return (
                 <g key={rel.id}>
                   <path
@@ -802,9 +898,9 @@ export default function ModelView() {
         </div>
         <div className="rel-layer">
           {rels.map((rel) => {
-            const a = endPoint(rel.fromTable, rel.fromCol);
-            const b = endPoint(rel.toTable, rel.toCol);
-            if (!a || !b) return null;
+            const ends = relEnds(rel);
+            if (!ends) return null;
+            const { a, b } = ends;
             return (
               <button
                 key={rel.id}

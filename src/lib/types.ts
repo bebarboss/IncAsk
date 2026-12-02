@@ -742,12 +742,24 @@ export interface ReportVisualInput {
 
 export interface ReportVisualPatch {
   title?: string;
+  type?: ReportVisualType;
   x?: number;
   y?: number;
   w?: number;
   h?: number;
   fieldsJson?: Record<string, unknown>;
   formatJson?: Record<string, unknown>;
+}
+
+export type ReportFieldZone =
+  | "filters" | "rows" | "cols" | "values"
+  | "x" | "y" | "legend" | "tooltip"
+  | "measure" | "compare" | "field" | "columns";
+
+export interface ReportDrillInfo {
+  label: string;
+  count: number;
+  tickets: { id: string; date: string; text: string }[];
 }
 
 // ------------------------------------------------------------------ v2 agent chat (model + report)
