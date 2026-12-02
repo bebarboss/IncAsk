@@ -298,6 +298,63 @@ fn canonical_def(conn: &Connection, raw: &Value) -> AppResult<(AnalysisDef, Stri
     Ok((def, instruction))
 }
 
+/// Complete a partial definition (from chat) with `default_def_for` the source table: keys the
+/// caller gave with a non-empty value win, the rest come from the defaults. No source given = the
+/// largest imported table.
+pub fn fill_defaults(conn: &Connection, raw: &Value) -> AppResult<Value> {
+    let given = raw.as_object().cloned().unwrap_or_default();
+    let source = given
+        .get("source_table")
+        .or_else(|| given.get("sourceTable"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("t_incidents");
+    let source = model::find_table(conn, source)?;
+    let mut out = default_def_for(conn, &source.id)?;
+    let obj = out.as_object_mut().expect("default def is an object");
+    for (k, v) in given {
+        let empty = match &v {
+            Value::Null => true,
+            Value::String(s) => s.trim().is_empty(),
+            Value::Array(a) => a.is_empty(),
+            Value::Object(o) => o.is_empty(),
+            _ => false,
+        };
+        if !empty {
+            let key = match k.as_str() {
+                "sourceTable" => "source_table",
+                "textColumns" => "text_columns",
+                "outputColumns" => "output_columns",
+                "carryColumns" => "carry_columns",
+                "extraAiColumns" => "extra_ai_columns",
+                "lowConfidence" => "low_confidence",
+                other => other,
+            };
+            obj.insert(key.to_string(), v);
+        }
+    }
+    obj.insert("source_table".into(), json!(source.id));
+    // levels given without output columns → outputs follow the levels (+ ความมั่นใจ)
+    if raw.get("output_columns").or_else(|| raw.get("outputColumns")).is_none() {
+        if let Some(levels) = obj.get("taxonomy").and_then(|t| t.get("levels")).and_then(|l| l.as_array()).filter(|l| !l.is_empty()) {
+            let mut outs: Vec<Value> = levels.clone();
+            outs.push(json!("ความมั่นใจ"));
+            obj.insert("output_columns".into(), Value::Array(outs));
+        }
+    }
+    Ok(out)
+}
+
+/// Validate a definition without writing anything; returns the resolved source table.
+pub fn check_def(conn: &Connection, def_json: &Value) -> AppResult<DocTable> {
+    if !def_json.is_object() {
+        return Err(AppError::new("bad_def", "คำจำกัดความ Analysis ต้องเป็นวัตถุ JSON"));
+    }
+    let (def, _) = canonical_def(conn, def_json)?;
+    model::find_table(conn, &def.source_table)
+}
+
 /// Create an analysis table from `def_json` (object). `instruction` overrides `def.instruction`.
 pub fn create_analysis(conn: &Connection, def_json: &Value, instruction: Option<&str>, name: Option<&str>) -> AppResult<String> {
     let mut body = def_json.clone();
@@ -470,40 +527,94 @@ fn pending_new_rows(conn: &Connection, stored: &Stored) -> AppResult<i64> {
     Ok(conn.query_row(&sql, [], |r| r.get(0))?)
 }
 
+fn is_description_name(n: &str) -> bool {
+    ["คำอธิบาย", "สรุป", "หมายเหตุ", "description", "desc", "note", "summary"].iter().any(|w| n.contains(w))
+}
+
+fn is_examples_name(n: &str) -> bool {
+    ["ตัวอย่าง", "example", "keyword", "คำค้น"].iter().any(|w| n.contains(w))
+}
+
+/// The category list for a new analysis: a reference table; else a table linked to the source in
+/// the model that is smaller than it (an imported "หัวข้อ" list, say); else none.
+fn default_taxonomy_table<'a>(conn: &Connection, source: &DocTable, tables: &'a [DocTable]) -> AppResult<Option<&'a DocTable>> {
+    if let Some(t) = tables.iter().find(|t| t.kind == "reference" && t.id != source.id) {
+        return Ok(Some(t));
+    }
+    let linked: Vec<String> = model::list_relationships(conn)?
+        .into_iter()
+        .filter(|r| r.active)
+        .filter_map(|r| {
+            if r.from_table == source.id {
+                Some(r.to_table)
+            } else if r.to_table == source.id {
+                Some(r.from_table)
+            } else {
+                None
+            }
+        })
+        .collect();
+    Ok(tables
+        .iter()
+        .filter(|t| t.kind != "analysis" && linked.contains(&t.id) && t.row_count < source.row_count)
+        .min_by_key(|t| t.row_count))
+}
+
 pub fn default_def_for(conn: &Connection, source_id: &str) -> AppResult<Value> {
     let source = model::find_table(conn, source_id)?;
     let tables = model::list_tables(conn)?;
-    let tax = tables.iter().find(|t| t.kind == "reference");
+    let tax = default_taxonomy_table(conn, &source, &tables)?;
+    let squash = |s: &str| s.split_whitespace().collect::<String>().to_lowercase();
+    // category columns of the taxonomy table, then its description / examples columns
+    let (levels, description, examples) = match tax {
+        Some(t) => {
+            let mut levels = Vec::new();
+            let mut description = None;
+            let mut examples = None;
+            for c in &t.columns {
+                let n = squash(&c.name);
+                if is_examples_name(&n) {
+                    examples.get_or_insert(c.name.clone());
+                } else if is_description_name(&n) {
+                    description.get_or_insert(c.name.clone());
+                } else if !matches!(c.name.as_str(), "เซอร์วิส" | "ต้นเหตุ" | "รหัส") && !n.contains("service") && n != "code" {
+                    levels.push(c.name.clone());
+                }
+            }
+            (levels, description, examples)
+        }
+        None => (Vec::new(), None, None),
+    };
+    // The text the AI reads: problem / detail / solution columns — never a column that already is
+    // one of the category levels (e.g. ProblemType when the taxonomy has "Problem Type").
+    let is_level = |name: &str| levels.iter().any(|l| squash(l) == squash(name));
     let text_columns: Vec<String> = source
         .columns
         .iter()
+        .filter(|c| !is_level(&c.name))
         .filter(|c| {
-            let n = c.name.to_lowercase();
-            ["ปัญหา", "รายละเอียด", "หัวข้อ", "อาการ", "description", "subject", "summary", "problem"]
-                .iter()
-                .any(|w| n.contains(w))
+            let n = squash(&c.name);
+            let type_like = n.ends_with("type") || n.ends_with("code") || n.ends_with("ประเภท");
+            !type_like
+                && ["ปัญหา", "รายละเอียด", "หัวข้อ", "อาการ", "วิธีแก้", "description", "detail", "subject", "summary", "problem", "solution", "interact", "remark"]
+                    .iter()
+                    .any(|w| n.contains(w))
         })
         .map(|c| c.name.clone())
         .collect();
     let text_columns = if text_columns.is_empty() {
-        source.columns.iter().filter(|c| c.col_type == "text").take(2).map(|c| c.name.clone()).collect()
+        source.columns.iter().filter(|c| c.col_type == "text" && !is_level(&c.name)).take(2).map(|c| c.name.clone()).collect()
     } else {
         text_columns
     };
     let taxonomy = tax.map(|t| {
-        let levels: Vec<String> = t
-            .columns
-            .iter()
-            .map(|c| c.name.clone())
-            .filter(|n| !matches!(n.as_str(), "คำอธิบาย" | "ตัวอย่าง" | "เซอร์วิส" | "ต้นเหตุ" | "รหัส"))
-            .collect();
         json!({
             "table": t.id,
             "group_by_source": source.columns.iter().any(|c| c.name == "เซอร์วิส").then_some("เซอร์วิส"),
             "group_by_taxonomy": t.columns.iter().any(|c| c.name == "เซอร์วิส").then_some("เซอร์วิส"),
             "levels": levels,
-            "description": "คำอธิบาย",
-            "examples": "ตัวอย่าง"
+            "description": description,
+            "examples": examples
         })
     });
     let mut output = taxonomy
@@ -819,7 +930,9 @@ pub fn write_results(conn: &Connection, plan: &RunPlan, results: &[(usize, RowRe
             ];
             for c in &data_cols {
                 let ai_col = plan.def.output_columns.iter().any(|o| o == c) || plan.def.extra_ai_columns.iter().any(|e| &e.name == c);
-                let v = if ai_col {
+                let v = if c == "ความมั่นใจ" && res.fields.get(c).is_none() {
+                    if res.source == "error" { String::new() } else { format!("{:.2}", res.confidence) }
+                } else if ai_col {
                     json_string(&res.fields, c).unwrap_or_else(|| item.cells.get(c).cloned().unwrap_or_default())
                 } else {
                     item.cells.get(c).cloned().unwrap_or_default()
@@ -1620,6 +1733,37 @@ mod tests {
         let plan = prepare_run(&c, &id, false, "gpt-x").unwrap();
         let (hits, todo) = cached_results(&c, &plan, true).unwrap();
         assert_eq!((hits.len(), todo.len()), (1, 1));
+    }
+
+    #[test]
+    fn chat_def_with_ticket_word_gets_linked_topic_table_and_sensible_columns() {
+        let c = conn();
+        let src = import(&c, "S1550 Helpdesk Incident", "imported", Some("CaseNo"), &["CaseNo", "Category", "SubCategory", "ProductType", "ProblemType", "InteractDescription", "Solution", "CreateDate"], &[
+            &["1", "POS", "Printer", "HW", "พิมพ์ไม่ออก", "เครื่องพิมพ์ใบเสร็จไม่ออก", "เปลี่ยนกระดาษ", "2026-10-01"],
+            &["2", "POS", "Login", "SW", "เข้าไม่ได้", "ล็อกอินไม่ได้", "รีเซ็ตรหัส", "2026-10-02"],
+            &["3", "POS", "Printer", "HW", "พิมพ์ไม่ออก", "พิมพ์ซ้ำ", "รีสตาร์ท", "2026-10-03"],
+        ]);
+        let topics = import(&c, "หัวข้อ", "imported", None, &["Category", "SubCategory", "ProductType", "Problem Type", "สรุปวิเคราะห์ Call"], &[
+            &["POS", "Printer", "HW", "พิมพ์ไม่ออก", "ปัญหาเครื่องพิมพ์"],
+            &["POS", "Login", "SW", "เข้าไม่ได้", "ปัญหาบัญชี"],
+        ]);
+        model::create_relationship(&c, &src, "SubCategory", &topics, "SubCategory").unwrap();
+        // the chat model names "the ticket table" instead of the real name
+        let def = fill_defaults(&c, &json!({"source_table": "ทิกเก็ต", "instruction": "จัดตามอาการ"})).unwrap();
+        assert_eq!(def["source_table"], json!(src));
+        assert_eq!(def["taxonomy"]["table"], json!(topics), "linked imported list is the taxonomy");
+        assert_eq!(def["taxonomy"]["levels"], json!(["Category", "SubCategory", "ProductType", "Problem Type"]));
+        assert_eq!(def["taxonomy"]["description"], json!("สรุปวิเคราะห์ Call"));
+        assert_eq!(def["text_columns"], json!(["InteractDescription", "Solution"]), "no category columns in the AI's text");
+        assert_eq!(def["instruction"], json!("จัดตามอาการ"));
+        let table = check_def(&c, &def).unwrap();
+        assert_eq!(table.id, src);
+        let id = create_analysis(&c, &def, None, None).unwrap();
+        let p = run_one(&c, &id, true, "").unwrap();
+        assert_eq!(p.total, 3);
+        // an unknown name still fails, and says which tables exist
+        let err = fill_defaults(&c, &json!({"source_table": "ไม่มีจริง"})).unwrap_err();
+        assert!(err.message.contains("หัวข้อ"), "{}", err.message);
     }
 
     #[test]

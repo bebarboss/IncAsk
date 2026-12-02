@@ -136,7 +136,17 @@ function measureWorldGeom(world: HTMLElement, zoom: number): Geom {
     const r = el.getBoundingClientRect();
     // Skip scrolled-out / zero-size rows — keeps endpoints on visible cells.
     if (r.width < 1 || r.height < 1) return;
-    cols[key] = point(r);
+    const p = point(r);
+    // A row scrolled out of its box's column list pins the line to the list's top/bottom edge
+    // (it used to follow the hidden row outside the box).
+    const list = el.closest(".model-table-cols");
+    if (list) {
+      const lr = list.getBoundingClientRect();
+      const top = (lr.top - base.top) / z + 6;
+      const bottom = (lr.bottom - base.top) / z - 6;
+      if (bottom > top) p.y = Math.min(Math.max(p.y, top), bottom);
+    }
+    cols[key] = p;
   });
   return { cols, boxes };
 }
@@ -427,6 +437,21 @@ export default function ModelView() {
       cancelAnimationFrame(raf);
       ro.disconnect();
     };
+  }, []);
+
+  // A box's column list scrolled: re-measure on the next frame (lines follow the visible rows).
+  const remeasureRaf = useRef(0);
+  const remeasure = useCallback(() => {
+    cancelAnimationFrame(remeasureRaf.current);
+    remeasureRaf.current = requestAnimationFrame(() => {
+      if (Object.keys(draftRef.current).length > 0) return;
+      const world = worldRef.current;
+      if (!world) return;
+      const measured = measureWorldGeom(world, zoomRef.current || 1);
+      if (geomEqual(baseGeomRef.current, measured)) return;
+      baseGeomRef.current = measured;
+      setGeomVer((n) => n + 1);
+    });
   }, []);
 
   // Live endpoints: resting measure + draft offset (render-time, no setState).
@@ -870,7 +895,7 @@ export default function ModelView() {
                 </div>
                 {!table.collapsed && (
                   <>
-                    <ul className="model-table-cols">
+                    <ul className="model-table-cols" onScroll={remeasure}>
                       {(table.columns ?? []).map((col) => (
                         <li
                           key={col.name}

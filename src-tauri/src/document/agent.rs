@@ -180,7 +180,7 @@ pub fn execute_tool(conn: &Connection, scope: &str, name: &str, args: &Value, co
             serde_json::to_value(rel)?
         }
         "create_analysis" => {
-            let def = arg(args, "def", "def_json").cloned().unwrap_or_else(|| args.clone());
+            let def = analysis::fill_defaults(conn, &arg(args, "def", "def_json").cloned().unwrap_or_else(|| args.clone()))?;
             let id = analysis::create_analysis(
                 conn,
                 &def,
@@ -287,12 +287,26 @@ fn page_of(conn: &Connection, id_or_name: &str) -> AppResult<String> {
 
 pub fn confirm_card(conn: &Connection, name: &str, args: &Value) -> AppResult<ChatConfirmCard> {
     let table = arg_str(args, "table", "table_id");
-    let rows = analysis::estimate_rows(conn, if table.is_empty() { "t_incidents" } else { table }).unwrap_or(0);
+    // create_analysis: check the definition now, so a wrong table/column is answered before the
+    // user is asked to confirm (and the chat model can correct it)
+    let source = if name == "create_analysis" {
+        let def = arg(args, "def", "def_json").cloned().unwrap_or_else(|| args.clone());
+        Some(analysis::check_def(conn, &analysis::fill_defaults(conn, &def)?)?)
+    } else {
+        None
+    };
+    let rows = match &source {
+        Some(t) => t.row_count,
+        None => analysis::estimate_rows(conn, if table.is_empty() { "t_incidents" } else { table }).unwrap_or(0),
+    };
     let tokens = rows.saturating_mul(400).max(1);
     let (title, detail, id) = match name {
         "create_analysis" => (
             "สร้างตาราง Analysis".to_string(),
-            format!("จะสร้างตารางผลจัดหมวดจากข้อมูลประมาณ {rows} แถว ยังไม่ส่งข้อความไป Gateway จนกว่าจะรัน"),
+            format!(
+                "จะสร้างตารางผลจัดหมวดจากตาราง \"{}\" ประมาณ {rows} แถว ยังไม่ส่งข้อความไป Gateway จนกว่าจะรัน",
+                source.as_ref().map(|t| t.name.as_str()).unwrap_or("")
+            ),
             "create-analysis".to_string(),
         ),
         "update_analysis" => (
@@ -360,7 +374,14 @@ fn apply_planned(conn: &Connection, scope: &str, planned: Vec<Planned>) -> AppRe
                 let name = spec.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let args = spec.get("args").cloned().unwrap_or(json!({}));
                 let confirmed = spec.get("confirmed").and_then(|v| v.as_bool()).unwrap_or(false);
-                match execute_tool(conn, scope, name, &args, confirmed)? {
+                let out = match execute_tool(conn, scope, name, &args, confirmed) {
+                    Ok(out) => out,
+                    Err(e) => {
+                        parts.push(ChatTurnPart { kind: "text".into(), text: Some(format!("ทำไม่สำเร็จ: {}", e.message)), tool: None, confirm: None });
+                        continue;
+                    }
+                };
+                match out {
                     ToolOutput::Confirm(card) => {
                         pending = Some(json!({"name": name, "args": args, "confirmed": true}));
                         parts.push(ChatTurnPart { kind: "text".into(), text: Some(card.detail.clone()), tool: None, confirm: None });
@@ -467,7 +488,11 @@ pub async fn chat_turn_llm(
     let system = if scope == "model" {
         format!(
             "คุณเป็นผู้ช่วยออกแบบโมเดลข้อมูลใน IncAsk ตอบเป็นภาษาไทยสั้นๆ \
-ใช้เฉพาะ tool ที่ให้มา ห้ามสร้างคำสั่งนอกรายการ เห็นแค่ schema ด้านล่าง (ไม่ใช่ข้อมูลเต็ม):\n{brief}"
+ใช้เฉพาะ tool ที่ให้มา ห้ามสร้างคำสั่งนอกรายการ อ้างตารางด้วย id จากรายการด้านล่างเสมอ \
+ถ้า tool ตอบ error ให้แก้ argument แล้วเรียกใหม่ \
+สร้าง Analysis: def = {{\"source_table\": id ตารางทิกเก็ต, \"text_columns\": [คอลัมน์ข้อความปัญหา], \"carry_columns\": [คีย์/วันที่/กลุ่ม], \
+\"taxonomy\": {{\"table\": id ตารางหมวดหมู่, \"levels\": [คอลัมน์หมวดตามลำดับชั้น]}}}} \
+เห็นแค่ schema ด้านล่าง (ไม่ใช่ข้อมูลเต็ม):\n{brief}"
         )
     } else {
         format!(
@@ -481,6 +506,7 @@ pub async fn chat_turn_llm(
     let mut pending = None;
     let mut tokens_in: i64 = 0;
     let mut tokens_out: i64 = 0;
+    let mut last_err: Option<String> = None;
 
     for _round in 0..4 {
         let completion = match llm::complete(&llm::Request {
@@ -527,7 +553,17 @@ pub async fn chat_turn_llm(
         for tc in &completion.tool_calls {
             let args: Value = serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
             let confirmed = !is_costly(&tc.name);
-            match execute_tool(conn, scope, &tc.name, &args, confirmed)? {
+            // A tool error goes back to the model as the tool result so it can correct itself
+            // (wrong table name, missing column …) instead of ending the whole turn.
+            let out = match execute_tool(conn, scope, &tc.name, &args, confirmed) {
+                Ok(out) => out,
+                Err(e) => {
+                    last_err = Some(e.message.clone());
+                    messages.push(ChatMessage::tool_result(&tc.id, &tc.name, json!({"error": e.message}).to_string()));
+                    continue;
+                }
+            };
+            match out {
                 ToolOutput::Confirm(card) => {
                     pending = Some(json!({"name": tc.name, "args": args, "confirmed": true}));
                     parts.push(ChatTurnPart { kind: "text".into(), text: Some(card.detail.clone()), tool: None, confirm: None });
@@ -557,6 +593,11 @@ pub async fn chat_turn_llm(
     }
 
     if parts.is_empty() {
+        if let Some(e) = last_err {
+            // the model gave up after a tool error: say what failed rather than guessing
+            parts.push(ChatTurnPart { kind: "text".into(), text: Some(format!("ทำไม่สำเร็จ: {e}")), tool: None, confirm: None });
+            return finish_turn(conn, scope, message, parts, pending, tokens_in, tokens_out);
+        }
         let planned = plan(conn, scope, message)?;
         let (p, pend) = apply_planned(conn, scope, planned)?;
         return finish_turn(conn, scope, message, p, pend, tokens_in, tokens_out);
