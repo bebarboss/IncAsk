@@ -2,6 +2,7 @@
 // choices (keyboard). Shared by the app and the offline HTML report.
 import { useEffect, useState } from "react";
 import { X } from "lucide-react";
+import { beginPointerDrag } from "../lib/fieldDrag";
 import type { ViewConfig } from "../lib/types";
 import { SkeletonList, usePopover } from "./ui";
 import { fieldLabel, valueLabel } from "./PivotTable";
@@ -24,14 +25,14 @@ export function PivotConfigBar({ view, fields, loadValues, onPlace, onChange }: 
   onPlace: (field: string, zone: Zone) => void; onChange: (p: Partial<ViewConfig>) => void;
 }) {
   const used = new Set([...view.rows, view.col, ...view.filters.map((f) => f.field)]);
-  const drop = (zone: Zone) => ({
-    onDragOver: (e: React.DragEvent) => e.preventDefault(),
-    onDrop: (e: React.DragEvent) => { const f = e.dataTransfer.getData("text/field"); if (f) onPlace(f, zone); },
-  });
+  // drop targets for beginPointerDrag (HTML5 drag does not work inside the Tauri window)
+  const drop = (zone: Zone) => ({ "data-pv-zone": zone });
+  const dragField = (e: React.PointerEvent<HTMLElement>, f: string) =>
+    beginPointerDrag(e, fieldLabel(f), "[data-pv-zone]", (el) => onPlace(f, el.dataset.pvZone as Zone));
   const chip = (f: string, onRemove: () => void) => (
-    <span key={f} className="chip" draggable onDragStart={(e) => e.dataTransfer.setData("text/field", f)}>
+    <span key={f} className="chip" style={{ cursor: "grab" }} onPointerDown={(e) => dragField(e, f)}>
       {fieldLabel(f)}
-      <button className="attach-x" aria-label={`เอา ${fieldLabel(f)} ออก`} onClick={onRemove}><X size={12} strokeWidth={2.4} /></button>
+      <button className="attach-x" data-no-drag aria-label={`เอา ${fieldLabel(f)} ออก`} onClick={onRemove}><X size={12} strokeWidth={2.4} /></button>
     </span>
   );
   return (
@@ -68,17 +69,20 @@ export function PivotConfigBar({ view, fields, loadValues, onPlace, onChange }: 
       </div>
       <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6, paddingTop: 8, borderTop: "1px solid var(--border-soft)" }}>
         <span className="muted" style={{ fontSize: 12 }}>ฟิลด์ (ลากไปวาง หรือคลิก):</span>
-        {fields.filter((f) => !used.has(f)).map((f) => <FieldChip key={f} field={f} onPlace={onPlace} canRow={view.rows.length < 3} />)}
+        {fields.filter((f) => !used.has(f)).map((f) => <FieldChip key={f} field={f} onPlace={onPlace} canRow={view.rows.length < 3} onDrag={dragField} />)}
       </div>
     </section>
   );
 }
 
-function FieldChip({ field, onPlace, canRow }: { field: string; onPlace: (f: string, z: Zone) => void; canRow: boolean }) {
+function FieldChip({ field, onPlace, canRow, onDrag }: {
+  field: string; onPlace: (f: string, z: Zone) => void; canRow: boolean;
+  onDrag: (e: React.PointerEvent<HTMLElement>, f: string) => void;
+}) {
   const pop = usePopover();
   return (
     <div ref={pop.ref} style={{ position: "relative" }}>
-      <button className="chip dashed" draggable onDragStart={(e) => e.dataTransfer.setData("text/field", field)} aria-haspopup="menu" aria-expanded={pop.open} onClick={() => pop.setOpen(!pop.open)}>
+      <button className="chip dashed" style={{ cursor: "grab" }} onPointerDown={(e) => onDrag(e, field)} aria-haspopup="menu" aria-expanded={pop.open} onClick={() => pop.setOpen(!pop.open)}>
         {field.startsWith("src:") ? `${fieldLabel(field)} · ต้นทาง` : fieldLabel(field)}
       </button>
       {pop.open && (

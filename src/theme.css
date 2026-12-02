@@ -1634,3 +1634,24 @@ code { font-family: var(--mono); font-size: 12.5px; background: var(--code); col
 .an-inline { flex-direction: row; align-items: center; gap: 8px; }
 .an-tax-select { max-width: 420px; }
 .an-extra { display: grid; grid-template-columns: 180px 1fr auto; gap: 8px; align-items: center; }
+
+/* report: page picker at the bottom of the canvas (replaces the left page list) */
+.report-page-bar {
+  position: absolute; left: 16px; bottom: 22px; z-index: 31;
+  display: flex; align-items: center; gap: 6px;
+  padding: 4px 6px 4px 10px;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+  box-shadow: var(--shadow); color: var(--muted);
+}
+.report-page-bar .select { min-width: 140px; max-width: 220px; height: 32px; }
+
+/* report: dragging a column from the Data pane into a Build zone (pointer based) */
+.report-data-col { user-select: none; cursor: grab; }
+body.field-dragging, body.field-dragging * { cursor: grabbing !important; user-select: none !important; }
+.field-drag-ghost {
+  position: fixed; left: 0; top: 0; z-index: 1000; pointer-events: none;
+  padding: 4px 10px; border-radius: 8px; font-size: 13px; white-space: nowrap;
+  background: var(--accent); color: #fff; box-shadow: var(--shadow);
+}
+.report-zone.drop-over { outline: 2px dashed var(--accent); outline-offset: -2px; background: var(--accent-soft); }
+.pv-zone.drop-over, th[data-col-key].drop-over { outline: 2px dashed var(--accent); outline-offset: -2px; background: var(--accent-soft); border-radius: 8px; }

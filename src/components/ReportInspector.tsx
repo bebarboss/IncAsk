@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   BarChart3,
   ChevronDown,
@@ -16,6 +16,7 @@ import {
 import { th } from "../i18n/th";
 import { ANALYSIS_DONE_EVENT } from "./AnalysisRun";
 import { api } from "../lib/api";
+import { beginFieldDrag, FIELD_DROP_EVENT, type FieldDropDetail } from "../lib/fieldDrag";
 import type {
   DocColumnKind,
   DocTableSummary,
@@ -39,7 +40,6 @@ const TYPE_ICONS: Record<ReportVisualType, typeof Table2> = {
   slicer: SlidersHorizontal,
 };
 
-const FIELD_MIME = "application/x-incask-field";
 
 type ZoneDef = { id: ReportFieldZone; label: string; multi: boolean };
 
@@ -157,14 +157,6 @@ function rebase(fields: Record<string, unknown>, tables: DocTableSummary[]): Rec
   if (best) next.table = best.id;
   if (Object.keys(meta).length === 0) delete next.meta;
   return next;
-}
-
-function parseDrag(raw: string): { tableId: string; column: string } | null {
-  try {
-    const v = JSON.parse(raw) as { tableId?: string; column?: string };
-    if (v.tableId && v.column) return { tableId: v.tableId, column: v.column };
-  } catch { /* ignore */ }
-  return null;
 }
 
 export function ReportInspector({
@@ -309,12 +301,19 @@ export function ReportInspector({
     setMenu(null);
   }
 
-  function onDropZone(zone: ZoneDef, e: React.DragEvent) {
-    e.preventDefault();
-    const hit = parseDrag(e.dataTransfer.getData(FIELD_MIME) || e.dataTransfer.getData("text/plain"));
-    if (!hit) return;
-    addField(zone.id, hit.column, zone.multi, hit.tableId);
-  }
+  // a column dropped from the Data pane (another instance of this component) onto one of our zones
+  const dropRef = useRef<(d: FieldDropDetail) => void>(() => undefined);
+  dropRef.current = (d) => {
+    const zone = zones.find((z) => z.id === d.zone);
+    if (!visual || !zone) return;
+    addField(zone.id, d.column, zone.multi, d.tableId);
+  };
+  useEffect(() => {
+    if (pane === "data") return;
+    const on = (e: Event) => dropRef.current((e as CustomEvent<FieldDropDetail>).detail);
+    window.addEventListener(FIELD_DROP_EVENT, on);
+    return () => window.removeEventListener(FIELD_DROP_EVENT, on);
+  }, [pane]);
 
   function setFormat(key: string, value: unknown) {
     if (!visual) return;
@@ -367,13 +366,7 @@ export function ReportInspector({
                     <li key={c.name}>
                       <label
                         className="check-row report-data-col"
-                        draggable={!!visual}
-                        onDragStart={(e) => {
-                          const payload = JSON.stringify({ tableId: t.id, column: c.name });
-                          e.dataTransfer.setData(FIELD_MIME, payload);
-                          e.dataTransfer.setData("text/plain", payload);
-                          e.dataTransfer.effectAllowed = "copy";
-                        }}
+                        onPointerDown={(e) => beginFieldDrag(e, { tableId: t.id, column: c.name })}
                       >
                         <input type="checkbox" checked={on} disabled={busy} onChange={() => toggleData(t, c.name, c.kind)} />
                         <span>{c.name}</span>
@@ -471,8 +464,7 @@ export function ReportInspector({
                         <div
                           key={z.id}
                           className="report-zone"
-                          onDragOver={(e) => e.preventDefault()}
-                          onDrop={(e) => onDropZone(z, e)}
+                          data-field-zone={z.id}
                         >
                           <div className="report-zone-label">{z.label}</div>
                           <div className="report-zone-chips">

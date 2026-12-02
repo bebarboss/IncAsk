@@ -1,16 +1,14 @@
 import type React from "react";
 import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import {
+  FileText,
   ChevronsLeft,
   ChevronsRight,
   BarChart3,
-  ChevronRight,
   LayoutGrid,
   LineChart,
   Maximize2,
   Monitor,
-  PanelLeftClose,
-  PanelLeftOpen,
   PanelRightOpen,
   Pencil,
   PieChart,
@@ -64,7 +62,6 @@ export default function ReportView({ present, onPresentChange }: Props) {
   const [selected, setSelected] = useState<string | null>(null);
   const [editMode, setEditMode] = useState(true);
   const [rightTab, setRightTab] = useState<"visual" | "data" | "detail">("visual");
-  const [pagesOpen, setPagesOpen] = useState(true);
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [dataPaneOpen, setDataPaneOpen] = useState(true);
   const [zoom, setZoom] = useState(1);
@@ -369,72 +366,11 @@ export default function ReportView({ present, onPresentChange }: Props) {
   };
 
   return (
-    <div className={`doc-view report-view ${isPresent ? "present" : ""} ${editMode ? "edit" : "view"} ${pagesOpen ? "" : "pages-collapsed"} ${inspectorOpen ? "" : "inspector-collapsed"}`.trim()}>
-      {!isPresent && (
-        <aside className={`report-pages-panel${pagesOpen ? "" : " collapsed"}`}>
-          {pagesOpen ? (
-            <>
-              <div className="report-pages-head">
-                <h2>{th.reportPages}</h2>
-                <div className="report-panel-actions">
-                  <button type="button" className="icon-btn" aria-label={th.reportAddPage} onClick={() => void addPage()}>
-                    <Plus size={18} strokeWidth={1.8} />
-                  </button>
-                  <button
-                    type="button"
-                    className="icon-btn"
-                    aria-label={th.reportCollapsePages}
-                    aria-expanded={true}
-                    onClick={() => setPagesOpen(false)}
-                  >
-                    <PanelLeftClose size={18} strokeWidth={1.8} />
-                  </button>
-                </div>
-              </div>
-              <ul className="report-pages-list">
-                {pages.map((p) => (
-                  <li key={p.id}>
-                    <button
-                      type="button"
-                      className={pageId === p.id ? "selected" : undefined}
-                      onClick={() => setPageId(p.id)}
-                    >
-                      {p.name}
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            </>
-          ) : (
-            <button
-              type="button"
-              className="report-rail-btn"
-              aria-label={th.reportExpandPages}
-              aria-expanded={false}
-              title={th.reportPages}
-              onClick={() => setPagesOpen(true)}
-            >
-              <PanelLeftOpen size={18} strokeWidth={1.8} />
-              <ChevronRight size={14} strokeWidth={1.8} aria-hidden />
-            </button>
-          )}
-        </aside>
-      )}
-
+    <div className={`doc-view report-view ${isPresent ? "present" : ""} ${editMode ? "edit" : "view"} ${inspectorOpen ? "" : "inspector-collapsed"}`.trim()}>
       <div className="report-center">
         {!isPresent && (
           <header className="report-toolbar">
             <div className="report-toolbar-modes">
-              {!pagesOpen && (
-                <button
-                  type="button"
-                  className="icon-btn bordered"
-                  aria-label={th.reportExpandPages}
-                  onClick={() => setPagesOpen(true)}
-                >
-                  <PanelLeftOpen size={18} strokeWidth={1.8} />
-                </button>
-              )}
               <button
                 type="button"
                 className={`btn ${editMode ? "btn-primary" : ""}`}
@@ -543,6 +479,25 @@ export default function ReportView({ present, onPresentChange }: Props) {
             })}
           </div>
         </div>
+        {!isPresent && (
+          <div className="report-page-bar">
+            <FileText size={16} strokeWidth={1.8} aria-hidden />
+            <select
+              className="select"
+              aria-label={th.reportPages}
+              title={th.reportPages}
+              value={pageId ?? ""}
+              onChange={(e) => setPageId(e.target.value)}
+            >
+              {pages.map((p) => (
+                <option key={p.id} value={p.id}>{p.name}</option>
+              ))}
+            </select>
+            <button type="button" className="icon-btn" aria-label={th.reportAddPage} title={th.reportAddPage} onClick={() => void addPage()}>
+              <Plus size={16} strokeWidth={1.8} />
+            </button>
+          </div>
+        )}
       </div>
 
       {!isPresent && (

@@ -14,6 +14,7 @@ import { ErrorState, Modal, usePopover } from "../components/ui";
 import { NoData } from "../components/NoData";
 import { CategoryPicker, categoryLabel, useTaxonomy } from "../components/CategoryPicker";
 import { TicketSidebar } from "../components/TicketPanel";
+import { beginPointerDrag } from "../lib/fieldDrag";
 
 const PAGE = 200;
 const PREF = "results_columns";
@@ -265,15 +266,17 @@ export default function ResultsPageView({ project }: { project: Project }) {
     return (
       <th key={h.id} scope="col" style={{ width: h.getSize(), position: "sticky", top: 0, left: pinned ? h.column.getStart("left") : undefined, zIndex: pinned ? 3 : 2, padding: 0 }}
         aria-sort={sorted === "asc" ? "ascending" : sorted === "desc" ? "descending" : undefined}
-        draggable={key !== "select"}
-        onDragStart={(e) => e.dataTransfer.setData("text/col", key)}
-        onDragOver={(e) => e.preventDefault()}
-        onDrop={(e) => {
-          const from = e.dataTransfer.getData("text/col");
-          if (!from || from === key) return;
-          const order = table.getState().columnOrder.filter((k) => k !== from);
-          order.splice(order.indexOf(key), 0, from);
-          table.setColumnOrder(order);
+        data-col-key={key}
+        onPointerDown={(e) => {
+          if (key === "select") return;
+          // drag a header onto another to move the column there (pointer based: see lib/fieldDrag)
+          beginPointerDrag(e, colLabel(key), "th[data-col-key]", (el) => {
+            const to = el.dataset.colKey;
+            if (!to || to === key || to === "select") return;
+            const order = table.getState().columnOrder.filter((k) => k !== key);
+            order.splice(order.indexOf(to), 0, key);
+            table.setColumnOrder(order);
+          });
         }}>
         <div style={{ display: "flex", alignItems: "center", padding: "8px 10px", gap: 4 }}>
           {key === "select" ? (
