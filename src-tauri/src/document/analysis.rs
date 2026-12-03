@@ -936,7 +936,8 @@ pub fn prepare_run(conn: &Connection, table_id: &str, new_rows_only: bool, model
             }
         }
     }
-    let needed = source_needed(&stored.def);
+    let source_cols: Vec<String> = source.columns.iter().map(|c| c.name.clone()).collect();
+    let needed = source_needed(&stored.def, &source_cols);
     for n in &needed {
         if !source.columns.iter().any(|c| c.name == *n) {
             return Err(AppError::new("no_column", format!("ไม่พบคอลัมน์ {n} ในตารางต้นทาง")));
@@ -1184,7 +1185,10 @@ pub fn llm_context(conn: &Connection, plan: &RunPlan) -> AppResult<LlmContext> {
 fn human_examples(conn: &Connection, plan: &RunPlan, cats: &[LlmCat]) -> AppResult<HashMap<String, Vec<(String, String)>>> {
     let phys = model::quote_ident(&model::physical_name(&plan.table_id)?);
     let src_phys = model::quote_ident(&model::physical_name(&plan.def.source_table)?);
-    let needed = source_needed(&plan.def);
+    let source_cols: Vec<String> = model::find_table(conn, &plan.def.source_table)
+        .map(|t| t.columns.iter().map(|c| c.name.clone()).collect())
+        .unwrap_or_default();
+    let needed = source_needed(&plan.def, &source_cols);
     if plan.def.text_columns.is_empty() || plan.def.output_columns.is_empty() {
         return Ok(HashMap::new());
     }
@@ -1363,13 +1367,35 @@ pub async fn ask_batch(
     Ok(done)
 }
 
-fn source_needed(def: &AnalysisDef) -> Vec<String> {
+/// Source columns named as `@Column` in an AI-column instruction (longest name wins, so
+/// `@Create` does not shadow `@CreateDate`). The AI gets their values next to the text.
+fn mentioned_columns(def: &AnalysisDef, source_cols: &[String]) -> Vec<String> {
+    let mut cols: Vec<&String> = source_cols.iter().collect();
+    cols.sort_by_key(|c| std::cmp::Reverse(c.chars().count()));
+    let mut out: Vec<String> = Vec::new();
+    for e in &def.extra_ai_columns {
+        let mut rest = e.instruction.as_str();
+        while let Some(at) = rest.find('@') {
+            rest = &rest[at + 1..];
+            if let Some(c) = cols.iter().find(|c| rest.starts_with(c.as_str())) {
+                if !out.contains(c) {
+                    out.push((*c).clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn source_needed(def: &AnalysisDef, source_cols: &[String]) -> Vec<String> {
     let mut out = Vec::new();
+    let mentioned = mentioned_columns(def, source_cols);
     for n in def
         .text_columns
         .iter()
         .chain(def.carry_columns.iter())
         .chain(def.taxonomy.as_ref().and_then(|t| t.group_by_source.as_ref()))
+        .chain(mentioned.iter())
     {
         if !out.contains(n) {
             out.push(n.clone());
@@ -1378,8 +1404,19 @@ fn source_needed(def: &AnalysisDef) -> Vec<String> {
     out
 }
 
+/// What the AI reads for one row: the text columns, then `Column: value` for each @-mentioned
+/// column that is not already one of them.
 fn text_of(def: &AnalysisDef, cells: &BTreeMap<String, String>) -> String {
-    def.text_columns.iter().filter_map(|c| cells.get(c)).cloned().collect::<Vec<_>>().join("\n")
+    let mut parts: Vec<String> = def.text_columns.iter().filter_map(|c| cells.get(c)).cloned().collect();
+    let names: Vec<String> = cells.keys().cloned().collect();
+    for c in mentioned_columns(def, &names) {
+        if !def.text_columns.contains(&c) {
+            if let Some(v) = cells.get(&c) {
+                parts.push(format!("{c}: {v}"));
+            }
+        }
+    }
+    parts.join("\n")
 }
 
 fn load_taxonomy(conn: &Connection, tax: Option<&TaxonomyDef>) -> AppResult<Vec<TaxHit>> {
@@ -1654,6 +1691,23 @@ fn pick(cells: &BTreeMap<String, String>, names: &[&str]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn at_mentions_feed_the_ai() {
+        let def: AnalysisDef = serde_json::from_value(serde_json::json!({
+            "source_table": "t", "text_columns": ["Solution"], "output_columns": ["ปี"],
+            "extra_ai_columns": [{"name": "ปี", "instruction": "ปี ค.ศ. จาก @CreateDate ตอบตัวเลข"}]
+        }))
+        .unwrap();
+        let cols = vec!["Create".to_string(), "CreateDate".to_string(), "Solution".to_string()];
+        assert_eq!(mentioned_columns(&def, &cols), vec!["CreateDate".to_string()]);
+        assert!(source_needed(&def, &cols).contains(&"CreateDate".to_string()));
+        let mut cells = BTreeMap::new();
+        cells.insert("Solution".to_string(), "รีสตาร์ท".to_string());
+        cells.insert("CreateDate".to_string(), "25/11/2026 13:11:25".to_string());
+        assert_eq!(text_of(&def, &cells), "รีสตาร์ท
+CreateDate: 25/11/2026 13:11:25");
+    }
     use crate::document::schema;
     use crate::ingest::Parsed;
 

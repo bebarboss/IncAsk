@@ -1333,6 +1333,12 @@ export function createMockBackend(): Backend {
       model.deleteRel(id);
       return touchFile();
     },
+    exportDocTableCsv: async (q: DocTableQuery) => {
+      await wait(150);
+      const t = docTables.find((x) => x.id === q.tableId);
+      if (!t) throw { code: "not_found", message: "ไม่พบตาราง" };
+      return allRows(q.tableId).length;
+    },
     queryDocTable: async (q: DocTableQuery) => {
       await wait(70);
       const t = docTables.find((x) => x.id === q.tableId);

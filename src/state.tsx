@@ -3,6 +3,9 @@ import { api, errMsg } from "./lib/api";
 import type { AppInfo, ClassifyProgress, FileSession, GatewayStatus, Project, Settings } from "./lib/types";
 
 export type DocView = "report" | "data" | "model";
+/** The report view (แสดงผล) is switched off for now: hidden in the rail, and asking for it opens Data. */
+export const REPORT_ENABLED = false;
+const usableView = (v: DocView): DocView => (v === "report" && !REPORT_ENABLED ? "data" : v);
 export type AppSection = "gateway" | "usage" | "theme" | "backup" | "about";
 /** @deprecated v0.6 tabs — kept so unused pages still typecheck until later steps remove them */
 export type ProjectTab = "import" | "classify" | "results" | "summary" | "settings";
@@ -90,7 +93,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [gateway, setGateway] = useState<GatewayStatus>({ state: "unknown", message: null, checkedAt: 0 });
   const [page, setPage] = useState<Page>({ name: "start" });
   const [session, setSession] = useState<FileSession | null>(null);
-  const [view, setViewState] = useState<DocView>("report");
+  const [view, setViewState] = useState<DocView>(usableView("report"));
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<AppSection>("gateway");
   const [fullscreen, setFs] = useState(false);
@@ -131,7 +134,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const applySession = useCallback((s: FileSession | null) => {
     setSession(s);
-    if (s) setPage({ name: "document", view: "report" });
+    if (s) setPage({ name: "document", view: usableView("report") });
     else setPage({ name: "start" });
   }, []);
 
@@ -243,7 +246,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
     applySession(await api.fileMarkDirty());
   }, [applySession]);
 
-  const setView = useCallback((v: DocView) => {
+  const setView = useCallback((want: DocView) => {
+    const v = usableView(want);
     setViewState(v);
     setPage({ name: "document", view: v });
   }, []);
@@ -259,8 +263,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
       setPage({ name: "start" });
       return;
     }
+    if (p.name === "document") {
+      const v = usableView(p.view);
+      setPage({ ...p, view: v });
+      setViewState(v);
+      return;
+    }
     setPage(p);
-    if (p.name === "document") setViewState(p.view);
   }, []);
 
   // keyboard: Ctrl+N/O/S/Shift+S/W
@@ -329,7 +338,7 @@ export function useApp(): Ctx {
 function initialPage(): Page {
   if (!api.mock) return { name: "start" };
   const p = new URLSearchParams(location.search).get("page");
-  if (p === "report" || p === "data" || p === "model") return { name: "document", view: p };
+  if (p === "report" || p === "data" || p === "model") return { name: "document", view: usableView(p) };
   if (p === "start" || p === "setup") return { name: p };
   return { name: "start" };
 }

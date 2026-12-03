@@ -376,6 +376,41 @@ fn split_qualified<'a>(tables: &'a [DocTable], requested: &str) -> Option<(&'a D
 /// for as `"<table>.<column>"`; it joins along the model's lines (up to 3 hops, plus Analysis ↔
 /// source). Each hop takes ONE matching row (the first by `_row`), so the base table's rows are never
 /// duplicated by a many-side match. Columns that cannot be linked come back in `unlinked`.
+/// Every row of a Data-view query (same columns, joins and search) as a CSV file. UTF-8 with a
+/// BOM so Excel shows Thai text. Returns the number of data rows written.
+pub fn export_doc_table_csv(conn: &Connection, q: &DocTableQuery, path: &Path) -> AppResult<usize> {
+    let mut wtr = csv::WriterBuilder::new().from_writer(Vec::new());
+    let mut q = q.clone();
+    q.offset = 0;
+    q.limit = 500;
+    let mut written = 0usize;
+    loop {
+        let page = query_doc_table(conn, &q)?;
+        if q.offset == 0 {
+            wtr.write_record(page.columns.iter().map(|c| c.name.as_str()))
+                .map_err(|e| AppError::new("csv", e.to_string()))?;
+        }
+        for row in &page.rows {
+            let cells = page.columns.iter().map(|c| match row.get(&c.name) {
+                Some(serde_json::Value::String(s)) => s.clone(),
+                Some(serde_json::Value::Null) | None => String::new(),
+                Some(v) => v.to_string(),
+            });
+            wtr.write_record(cells).map_err(|e| AppError::new("csv", e.to_string()))?;
+            written += 1;
+        }
+        if page.rows.is_empty() || q.offset + (page.rows.len() as i64) >= page.total {
+            break;
+        }
+        q.offset += page.rows.len() as i64;
+    }
+    let body = wtr.into_inner().map_err(|e| AppError::new("csv", e.to_string()))?;
+    let mut bytes = vec![0xEF, 0xBB, 0xBF];
+    bytes.extend_from_slice(&body);
+    std::fs::write(path, bytes).map_err(|e| AppError::new("write_failed", format!("บันทึกไฟล์ไม่ได้: {e}")))?;
+    Ok(written)
+}
+
 pub fn query_doc_table(conn: &Connection, q: &DocTableQuery) -> AppResult<DocTablePage> {
     let table = model::find_table(conn, &q.table_id)?;
     let summary = to_summary(conn, &table)?;

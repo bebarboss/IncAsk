@@ -16,6 +16,7 @@ import {
 import { th } from "../i18n/th";
 import { ANALYSIS_DONE_EVENT } from "./AnalysisRun";
 import { api } from "../lib/api";
+import { fieldChipLabel, splitDatePart } from "../lib/reportPivot";
 import { beginFieldDrag, FIELD_DROP_EVENT, type FieldDropDetail } from "../lib/fieldDrag";
 import type {
   DocColumnKind,
@@ -250,7 +251,7 @@ export function ReportInspector({
 
   /** zones of the selected visual that hold this table's column */
   const zonesWith = (tableId: string, column: string) =>
-    zones.filter((z) => readList(fields, z.id).includes(column) && chipTable(z.id, column) === tableId);
+    zones.filter((z) => readList(fields, z.id).some((c) => splitDatePart(c).column === column && chipTable(z.id, c) === tableId));
 
   /** Data list checkbox (Power BI): tick = put it where it fits, untick = take it out of the visual. */
   function toggleData(t: DocTableSummary, column: string, kind: DocColumnKind) {
@@ -269,8 +270,10 @@ export function ReportInspector({
       let next: Record<string, unknown> = { ...fields };
       const meta = metaOf(next);
       for (const z of inZones) {
-        next = writeList(next, z.id, readList(next, z.id).filter((c) => c !== column), z.multi);
-        delete meta[`${z.id}:${column}`];
+        const all = readList(next, z.id);
+        const gone = all.filter((c) => splitDatePart(c).column === column);
+        next = writeList(next, z.id, all.filter((c) => !gone.includes(c)), z.multi);
+        for (const c of gone) delete meta[`${z.id}:${c}`];
       }
       next.meta = meta;
       void patch({ fieldsJson: rebase(next, tables) });
@@ -289,6 +292,25 @@ export function ReportInspector({
     if (Object.keys(meta).length) next.meta = meta;
     else delete next.meta;
     void patch({ fieldsJson: next });
+    setMenu(null);
+  }
+
+  /** Date chip in แถว/คอลัมน์ → three chips ปี › เดือน › วัน of the same column (Power BI hierarchy). */
+  function splitDateHierarchy(zone: ReportFieldZone, name: string) {
+    if (!visual) return;
+    const { column } = splitDatePart(name);
+    const meta = metaOf(fields);
+    const tableId = (meta[`${zone}:${name}`]?.tableId as string | undefined) ?? undefined;
+    const parts = ["year", "month", "day"].map((p) => `${column}@${p}`);
+    const cur = readList(fields, zone);
+    const at = cur.indexOf(name);
+    const rest = cur.filter((c) => c !== name && !parts.includes(c));
+    const list = [...rest.slice(0, Math.max(0, at)), ...parts, ...rest.slice(Math.max(0, at))];
+    delete meta[`${zone}:${name}`];
+    for (const p of parts) meta[`${zone}:${p}`] = tableId ? { tableId } : {};
+    const next = writeList(fields, zone, list, true);
+    next.meta = meta;
+    void patch({ fieldsJson: rebase(next, tables) });
     setMenu(null);
   }
 
@@ -470,7 +492,7 @@ export function ReportInspector({
                           <div className="report-zone-chips">
                             {chips.map((c) => (
                               <span key={c} className="report-chip">
-                                <span>{c}</span>
+                                <span title={c}>{fieldChipLabel(c, metaOf(fields)[`${z.id}:${c}`]?.bucket as string | undefined)}</span>
                                 <button
                                   type="button"
                                   className="icon-btn"
@@ -492,6 +514,9 @@ export function ReportInspector({
                                         <button type="button" role="menuitem" onClick={() => setChipMeta(z.id, c, { bucket: "quarter" })}>{th.reportBucketQuarter}</button>
                                         <button type="button" role="menuitem" onClick={() => setChipMeta(z.id, c, { bucket: "year" })}>{th.reportBucketYear}</button>
                                         <button type="button" role="menuitem" onClick={() => setChipMeta(z.id, c, { bucket: "" })}>{th.reportBucketNone}</button>
+                                        {z.multi && (
+                                          <button type="button" role="menuitem" onClick={() => splitDateHierarchy(z.id, c)}>{th.reportDateHierarchy}</button>
+                                        )}
                                       </>
                                     )}
                                     {(z.id === "values" || z.id === "measure" || z.id === "y") && (

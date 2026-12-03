@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { ChevronDown, ChevronRight, Search } from "lucide-react";
+import { ChevronDown, ChevronRight, Download, Search, WrapText } from "lucide-react";
 import { th } from "../i18n/th";
 import { api, errMsg } from "../lib/api";
+import { beginPointerDrag } from "../lib/fieldDrag";
+import { useApp } from "../state";
 import type { DocTablePage, DocTableSummary } from "../lib/types";
 
 const PAGE = 80;
@@ -24,6 +26,10 @@ export default function DataView() {
   const [err, setErr] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [collapsedTables, setCollapsedTables] = useState<Set<string>>(new Set());
+  /** long text wraps onto new lines (default) or stays on one line */
+  const [wrap, setWrap] = useState(true);
+  const [exporting, setExporting] = useState(false);
+  const app = useApp();
 
   useEffect(() => {
     api.listDocTables()
@@ -121,6 +127,34 @@ export default function DataView() {
   };
   const baseName = tables.find((t) => t.id === tableId)?.name ?? "";
 
+  /** drag a header onto another: the column moves there (order = export order too) */
+  const moveField = (from: number, to: number) => {
+    if (from === to || from < 0 || to < 0) return;
+    setFields((prev) => {
+      const next = [...prev];
+      const [f] = next.splice(from, 1);
+      next.splice(to, 0, f);
+      return next;
+    });
+  };
+
+  const exportCsv = async () => {
+    if (!tableId || requested.length === 0) return;
+    const stamp = new Date().toISOString().slice(0, 10);
+    const name = `${baseName.replace(/[\/:*?"<>|]/g, "_").slice(0, 80) || "ข้อมูล"}_${stamp}.csv`;
+    const path = await api.pickSavePath(name, [{ name: "CSV", extensions: ["csv"] }]);
+    if (!path) return;
+    setExporting(true);
+    try {
+      const n = await api.exportDocTableCsv({ tableId, offset: 0, limit: 0, search: dataSearch || undefined, columns: requested }, path);
+      app.toast(th.dataExported(n));
+    } catch (e) {
+      setErr(errMsg(e));
+    } finally {
+      setExporting(false);
+    }
+  };
+
   const total = page?.total ?? 0;
   const canPrev = offset > 0;
   const canNext = offset + PAGE < total;
@@ -141,6 +175,12 @@ export default function DataView() {
           <div className="data-pager muted">
             {total.toLocaleString()} แถว · {offset + 1}–{Math.min(offset + PAGE, total)}
           </div>
+          <button type="button" className={`btn${wrap ? " btn-on" : ""}`} aria-pressed={wrap} title={th.dataWrap} onClick={() => setWrap((w) => !w)}>
+            <WrapText size={16} strokeWidth={1.8} aria-hidden /> {th.dataWrap}
+          </button>
+          <button type="button" className="btn" disabled={exporting || !page || requested.length === 0} title={th.dataExportHint} onClick={() => void exportCsv()}>
+            <Download size={16} strokeWidth={1.8} aria-hidden /> {exporting ? th.dataExporting : th.dataExportCsv}
+          </button>
           <div className="data-pager-btns">
             <button type="button" className="btn" disabled={!canPrev || loading} onClick={() => setOffset((o) => Math.max(0, o - PAGE))}>
               {th.back}
@@ -158,11 +198,23 @@ export default function DataView() {
 
         <div className="data-table-wrap" aria-busy={loading}>
           {page && page.columns.length > 0 ? (
-            <table className="data-grid">
+            <table className={`data-grid${wrap ? " wrap" : ""}`}>
               <thead>
                 <tr>
                   {page.columns.map((c) => (
-                    <th key={c.name}>{header(c.name)}</th>
+                    <th
+                      key={c.name}
+                      data-dv-col={c.name}
+                      className="data-col-drag"
+                      title={th.dataDragCol}
+                      onPointerDown={(e) =>
+                        beginPointerDrag(e, c.name, "th[data-dv-col]", (el) =>
+                          moveField(requested.indexOf(c.name), requested.indexOf(el.dataset.dvCol ?? "")),
+                        )
+                      }
+                    >
+                      {header(c.name)}
+                    </th>
                   ))}
                 </tr>
               </thead>

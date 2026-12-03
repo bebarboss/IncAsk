@@ -1,13 +1,13 @@
 // แถบซ้าย 72px (SPEC_v2 §3): แสดงผล / ข้อมูล / โมเดล + เฟืองตั้งค่า
 import { BarChart3, Database, Settings as SettingsIcon, Waypoints } from "lucide-react";
 import { th } from "../i18n/th";
-import { useApp, type DocView } from "../state";
+import { REPORT_ENABLED, useApp, type DocView } from "../state";
 
 const VIEWS: { id: DocView; label: string; Icon: typeof BarChart3 }[] = [
   { id: "report", label: th.viewReport, Icon: BarChart3 },
   { id: "data", label: th.viewData, Icon: Database },
   { id: "model", label: th.viewModel, Icon: Waypoints },
-];
+].filter((v) => REPORT_ENABLED || v.id !== "report") as { id: DocView; label: string; Icon: typeof BarChart3 }[];
 
 export function LeftRail() {
   const { view, setView, setSettingsOpen } = useApp();

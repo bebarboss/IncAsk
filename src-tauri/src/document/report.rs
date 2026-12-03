@@ -366,6 +366,19 @@ fn col_sql(table: &DocTable, alias: &str, column: &str) -> AppResult<String> {
     Ok(format!("{alias}.{}", model::quote_ident(column)))
 }
 
+/// SQL for the `YYYY-MM-DD` part of a date cell, or NULL. Reads ISO (`2026-11-25…`) and the
+/// day-first form exported by Thai systems (`25/11/2026 13:11:25`, `5/1/2569`, พ.ศ. → ค.ศ.).
+fn iso_day_sql(raw: &str) -> String {
+    let s = format!("trim(CAST({raw} AS TEXT))");
+    let rest = format!("substr({s}, instr({s}, '/') + 1)");
+    let d = format!("CAST(substr({s}, 1, instr({s}, '/') - 1) AS INTEGER)");
+    let m = format!("CAST(substr({rest}, 1, instr({rest}, '/') - 1) AS INTEGER)");
+    let y = format!("CAST(substr({rest}, instr({rest}, '/') + 1, 4) AS INTEGER)");
+    format!(
+        "CASE WHEN {s} GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*' THEN substr({s}, 1, 10) WHEN {s} GLOB '[0-9]*/[0-9]*/[0-9][0-9][0-9][0-9]*' THEN printf('%04d-%02d-%02d', {y} - CASE WHEN {y} > 2400 THEN 543 ELSE 0 END, {m}, {d}) ELSE NULL END"
+    )
+}
+
 fn dim_sql(base: &DocTable, joins: &[(String, DocTable)], dim: &PivotDim) -> AppResult<DimExpr> {
     let (alias, table) = locate(base, joins, dim.table_id.as_deref(), &dim.column)?;
     let raw = col_sql(table, &alias, &dim.column)?;
@@ -373,7 +386,7 @@ fn dim_sql(base: &DocTable, joins: &[(String, DocTable)], dim: &PivotDim) -> App
     let sql = if bucket.is_empty() {
         format!("COALESCE({raw}, '')")
     } else {
-        let day = format!("date(substr({raw}, 1, 10))");
+        let day = format!("date({})", iso_day_sql(&raw));
         let expr = match bucket.as_str() {
             "day" => day,
             "week" => format!("CASE WHEN {day} IS NULL THEN '' ELSE strftime('%G', {day}) || '-W' || strftime('%V', {day}) END"),
@@ -816,6 +829,29 @@ mod tests {
             ],
         };
         model::import_parsed(c, &spec, &parsed).unwrap().table.id
+    }
+
+    #[test]
+    fn day_first_dates_bucket_like_iso() {
+        let c = conn();
+        let one = |v: &str, b: &str| -> Option<String> {
+            let sql = format!("SELECT {}", dim_sql_for_test(&format!("'{v}'"), b));
+            c.query_row(&sql, [], |r| r.get::<_, Option<String>>(0)).unwrap()
+        };
+        assert_eq!(one("25/11/2026 13:11:25", "day").as_deref(), Some("2026-11-25"));
+        assert_eq!(one("01/10/2026 09:41:41", "month").as_deref(), Some("2026-10"));
+        assert_eq!(one("5/1/2569", "year").as_deref(), Some("2026"));
+        assert_eq!(one("2026-11-25T08:00:00", "day").as_deref(), Some("2026-11-25"));
+        assert_eq!(one("ไม่ใช่วันที่", "month").as_deref(), Some(""));
+    }
+
+    fn dim_sql_for_test(raw: &str, bucket: &str) -> String {
+        let day = format!("date({})", iso_day_sql(raw));
+        match bucket {
+            "day" => day,
+            "month" => format!("COALESCE(strftime('%Y-%m', {day}), '')"),
+            _ => format!("COALESCE(strftime('%Y', {day}), '')"),
+        }
     }
 
     #[test]

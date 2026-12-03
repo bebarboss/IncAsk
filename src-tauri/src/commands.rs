@@ -1227,6 +1227,11 @@ pub fn import_doc_table(state: S<'_>, path: String, sheet: Option<String>) -> Ap
 }
 
 #[tauri::command]
+pub fn export_doc_table_csv(state: S<'_>, query: crate::document::tables::DocTableQuery, path: String) -> AppResult<usize> {
+    doc_read(&state, |c| crate::document::tables::export_doc_table_csv(c, &query, std::path::Path::new(&path)))
+}
+
+#[tauri::command]
 pub fn query_doc_table(state: S<'_>, query: crate::document::tables::DocTableQuery) -> AppResult<crate::document::tables::DocTablePage> {
     doc_read(&state, |c| crate::document::tables::query_doc_table(c, &query))
 }

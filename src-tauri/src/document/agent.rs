@@ -462,8 +462,12 @@ fn schema_brief(conn: &Connection, scope: &str) -> AppResult<String> {
     }
     if scope == "report" {
         for p in report::list_pages(conn)? {
-            let n = report::list_visuals(conn, &p.id)?.len();
-            lines.push(format!("page {} id={} visuals={n}", p.name, p.id));
+            let vis = report::list_visuals(conn, &p.id)?;
+            lines.push(format!("page {} id={} visuals={}", p.name, p.id, vis.len()));
+            for v in vis {
+                // ids + current fields so the model can change an existing visual
+                lines.push(format!("  visual id={} type={} title={} fields={}", v.id, v.visual_type, v.title, clip(&v.fields_json.to_string(), 600)));
+            }
         }
     }
     Ok(lines.join("\n"))
@@ -510,7 +514,14 @@ pub async fn chat_turn_llm(
     } else {
         format!(
             "คุณเป็นผู้ช่วยจัดหน้ารายงานใน IncAsk ตอบเป็นภาษาไทยสั้นๆ \
-ใช้เฉพาะ tool ที่ให้มา ห้ามสร้างคำสั่งนอกรายการ schema:\n{brief}"
+ใช้เฉพาะ tool ที่ให้มา ห้ามสร้างคำสั่งนอกรายการ อ้างวิชวลด้วย id \
+fields ของวิชวล: {{\"table\": id ตารางหลัก, pivot ใช้ \"rows\"/\"cols\"/\"values\"/\"filters\" (รายการชื่อคอลัมน์), \
+กราฟแท่ง/เส้นใช้ \"x\", \"y\", \"legend\", donut ใช้ \"legend\", \"values\", card ใช้ \"measure\"; \
+values ใส่ \"count\" = นับแถว หรือ \"sum:คอลัมน์\" / \"avg:คอลัมน์\"; \
+คอลัมน์จากตารางอื่นใส่ \"meta\": {{\"rows:ชื่อคอลัมน์\": {{\"tableId\": id}}}}}} \
+แยกวันที่: ต่อท้ายชื่อคอลัมน์ด้วย @year @quarter @month @week @day \
+เช่นแยก ปี เดือน วัน = \"rows\": [\"CreateDate@year\", \"CreateDate@month\", \"CreateDate@day\"] \
+(อ่านวันที่แบบ 25/11/2026 ได้) แก้วิชวลเดิมใช้ update_visual_fields โดยส่ง fields ครบทุกช่อง schema:\n{brief}"
         )
     };
 

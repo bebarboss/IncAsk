@@ -156,6 +156,7 @@ pub fn run() {
             commands::describe_doc_table,
             commands::import_doc_table,
             commands::query_doc_table,
+            commands::export_doc_table_csv,
             commands::rename_doc_table,
             commands::delete_doc_table,
             commands::set_doc_key_column,

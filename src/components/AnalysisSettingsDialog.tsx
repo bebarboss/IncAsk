@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Plus, Search, Trash2 } from "lucide-react";
 import { Modal } from "./ui";
+import { MentionInput } from "./MentionInput";
 import { th } from "../i18n/th";
 import { api, errMsg } from "../lib/api";
 import type { AnalysisDefJson, AnalysisDraft, DocTableSummary } from "../lib/types";
@@ -228,7 +229,13 @@ export function AnalysisSettingsDialog({
             {extras.map((e, i) => (
               <div key={i} className="an-extra">
                 <input className="input" value={e.name} placeholder={th.anExtraNamePh} aria-label={th.anExtraName} onChange={(ev) => setExtra(i, { name: ev.target.value })} />
-                <input className="input" value={e.instruction} placeholder={th.anExtraInstrPh} aria-label={th.anExtraInstr} onChange={(ev) => setExtra(i, { instruction: ev.target.value })} />
+                <MentionInput
+                  value={e.instruction}
+                  columns={sourceCols}
+                  placeholder={th.anExtraInstrPh}
+                  ariaLabel={th.anExtraInstr}
+                  onChange={(v) => setExtra(i, { instruction: v })}
+                />
                 <button type="button" className="icon-btn" aria-label={th.anExtraRemove} onClick={() => setDef({ extra_ai_columns: extras.filter((_, j) => j !== i) })}>
                   <Trash2 size={16} strokeWidth={1.8} />
                 </button>

@@ -227,6 +227,8 @@ export interface Backend {
   updateRelationship(id: string, cardinality: string | null, active: boolean | null): Promise<SavedRelationship>;
   deleteRelationship(id: string): Promise<FileSession>;
   queryDocTable(q: DocTableQuery): Promise<DocTablePage>;
+  /** every row of the Data-view query (ticked columns, joins, search) → CSV file; returns rows written */
+  exportDocTableCsv(q: DocTableQuery, path: string): Promise<number>;
   listReportPages(): Promise<ReportPage[]>;
   createPage(name: string): Promise<ReportPage>;
   listVisuals(pageId: string): Promise<ReportVisual[]>;
@@ -402,6 +404,7 @@ function createTauriBackend(): Backend {
     updateRelationship: (id, cardinality, active) => call("update_relationship", { id, cardinality, active }),
     deleteRelationship: (id) => call("delete_relationship", { id }),
     queryDocTable: (q) => call("query_doc_table", { query: q }),
+    exportDocTableCsv: (q, path) => call("export_doc_table_csv", { query: q, path }),
     listReportPages: () => call("list_report_pages"),
     createPage: (name) => call("create_report_page", { name }),
     listVisuals: (pageId) => call("list_visuals", { pageId }),

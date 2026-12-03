@@ -24,12 +24,36 @@ function readMeta(fields: Record<string, unknown>, zone: string, column: string)
   return hit as ReportFieldMeta;
 }
 
-function toDim(column: string, zone: string, fields: Record<string, unknown>, tableId: string): PivotDimV2 {
-  const meta = readMeta(fields, zone, column);
+const DATE_PARTS = ["year", "quarter", "month", "week", "day"] as const;
+export type DatePart = (typeof DATE_PARTS)[number];
+
+/** "CreateDate@month" = the CreateDate column grouped by month, so one date column can sit in
+ *  a zone several times (ปี › เดือน › วัน). A plain name has no part. */
+export function splitDatePart(name: string): { column: string; part: DatePart | null } {
+  const at = name.lastIndexOf("@");
+  if (at > 0) {
+    const part = name.slice(at + 1) as DatePart;
+    if (DATE_PARTS.includes(part)) return { column: name.slice(0, at), part };
+  }
+  return { column: name, part: null };
+}
+
+const PART_LABEL: Record<DatePart, string> = { year: "ปี", quarter: "ไตรมาส", month: "เดือน", week: "สัปดาห์", day: "วัน" };
+
+/** Chip text: "CreateDate (เดือน)" for a date part or a bucketed chip. */
+export function fieldChipLabel(name: string, bucket?: string | null): string {
+  const { column, part } = splitDatePart(name);
+  const b = (bucket || part) as DatePart | null;
+  return b && PART_LABEL[b] ? `${column} (${PART_LABEL[b]})` : column;
+}
+
+function toDim(name: string, zone: string, fields: Record<string, unknown>, tableId: string): PivotDimV2 {
+  const meta = readMeta(fields, zone, name);
+  const { column, part } = splitDatePart(name);
   return {
     column,
     tableId: meta.tableId ?? tableId,
-    bucket: meta.bucket ?? null,
+    bucket: meta.bucket || part || null,
   };
 }
 
